@@ -1,7 +1,7 @@
 {
   "name": "dsh-mission-tower",
   "version": "0.1.0",
-  "description": "任务塔：一句话立项，自动实现、验证、发布并按真实使用持续改进的 DeepSeek Harness 插件。",
+  "description": "任务塔：用一句话驱动已有 GitHub 仓库、DSH 工作区或本地项目自动实现、独立验证、合并并同步；支持静态体验真实反馈闭环与护栏回滚的 DeepSeek Harness 插件。",
   "type": "module",
   "repository": {
     "type": "git",
@@ -17,7 +17,10 @@
     "deepseek-harness",
     "autonomous-delivery",
     "self-driving",
-    "mission-control"
+    "mission-control",
+    "autonomous-agent",
+    "developer-tools",
+    "workflow"
   ],
   "author": "kw-96",
   "license": "MIT",
@@ -36,15 +39,19 @@
     "cordis.patch.yml",
     "src",
     "docs",
+    "assets",
+    "screenshots.json",
     "locale",
     "scripts",
     "icon.svg",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "check": "node scripts/check.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "node scripts/check.mjs"
   },
   "engines": {
     "node": ">=24",
