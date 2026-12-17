@@ -1,0 +1,5 @@
+# dsh-mission-tower bundle patch. Inserts one Host row; the browser half is served
+# through package.json dsh.client and registers its own sidebar entry and main panel.
+- insert:
+    - id: dsh-mission-tower
+      name: 'dsh-mission-tower'
