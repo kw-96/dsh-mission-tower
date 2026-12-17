@@ -100,6 +100,18 @@ export class GitBroker {
     return path.join(this.mirrorsRoot, `${mission.id}.git`)
   }
 
+  runExternal(bin, args, opts = {}) {
+    return new Promise((resolve, reject) => {
+      execFile(bin, args, {
+        cwd: opts.cwd, encoding: 'utf8', timeout: opts.timeoutMs || 180000, maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true, env: scrubbedEnv(opts.env || {}),
+      }, (error, stdout, stderr) => {
+        if (error) { reject(new Error(String(stderr || error.message || '').trim().slice(0, 500) || 'command failed')); return }
+        resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') })
+      })
+    })
+  }
+
   async prepareMirror(mission) {
     const mirror = this.mirrorPath(mission)
     const branch = mission.repo.defaultBranch || 'main'
@@ -114,6 +126,7 @@ export class GitBroker {
       await this.run(['-C', mirror, 'fetch', '--prune', '--no-tags', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeoutMs: 120000, env: authEnv })
       const remoteSha = (await this.run(['-C', mirror, 'rev-parse', `refs/remotes/origin/${branch}`], { timeoutMs: 30000 })).stdout.trim()
       await this.run(['-C', mirror, 'update-ref', `refs/heads/${branch}`, remoteSha], { timeoutMs: 30000 })
+      this.ensureMirrorExcludes(mirror)
       return { mirrorPath: mirror, baseSha: remoteSha, branch }
     }
     const source = path.resolve(mission.repo.path || '')
@@ -132,7 +145,76 @@ export class GitBroker {
       baseSha = (await this.run(['-C', mirror, 'rev-parse', `refs/remotes/origin/${branch}`], { timeoutMs: 30000, code: 'BASE_BRANCH_MISSING' })).stdout.trim()
       await this.run(['-C', mirror, 'update-ref', `refs/heads/${branch}`, baseSha], { timeoutMs: 30000 })
     }
+    this.ensureMirrorExcludes(mirror)
     return { mirrorPath: mirror, baseSha, branch }
+  }
+
+  ensureMirrorExcludes(mirror) {
+    try {
+      const file = path.join(mirror, 'info', 'exclude')
+      if (!fs.existsSync(path.dirname(file))) return
+      const current = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
+      const additions = ['node_modules/', '.env', '.env.*', '.scratch/'].filter(pattern => !current.split(/\r?\n/).includes(pattern))
+      if (additions.length) fs.appendFileSync(file, (current && !current.endsWith('\n') ? '\n' : '') + additions.join('\n') + '\n')
+    } catch { /* best effort */ }
+  }
+
+  /** Reuse already-installed dependencies of a local DSH workspace without committing them. */
+  linkLocalDependencies(mission, worktreePath) {
+    try {
+      if (mission.repo.provider !== 'local') return false
+      const sourceModules = path.join(path.resolve(mission.repo.path || ''), 'node_modules')
+      const target = path.join(worktreePath, 'node_modules')
+      if (!fs.existsSync(sourceModules) || fs.existsSync(target)) return false
+      fs.symlinkSync(sourceModules, target, process.platform === 'win32' ? 'junction' : 'dir')
+      return true
+    } catch { return false }
+  }
+
+  /** Best-effort dependency cache for existing Node projects (scripts disabled; ignored by Git). */
+  async prepareNodeDependencies(mission, worktreePath) {
+    try {
+      const target = path.join(worktreePath, 'node_modules')
+      if (fs.existsSync(target)) return false
+      const pkgFile = path.join(worktreePath, 'package.json')
+      if (!fs.existsSync(pkgFile)) return false
+      let pkg
+      try { pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8')) } catch { return false }
+      const dependencies = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }
+      if (Object.keys(dependencies).length === 0) return false
+      if (mission.repo.provider === 'local' && this.linkLocalDependencies(mission, worktreePath)) return true
+      const key = sha256(JSON.stringify({ dependencies: pkg.dependencies || {}, devDependencies: pkg.devDependencies || {} })).slice(0, 16)
+      const depsDir = path.join(this.stateDir, 'git-deps', `${mission.id}-${key}`)
+      const cacheModules = path.join(depsDir, 'node_modules')
+      if (!fs.existsSync(cacheModules)) {
+        fs.mkdirSync(depsDir, { recursive: true })
+        fs.writeFileSync(path.join(depsDir, 'package.json'), JSON.stringify({ name: 'mission-tower-deps', version: '1.0.0', private: true, dependencies }, null, 2))
+        await this.runExternal('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'], { cwd: depsDir, timeoutMs: 180000 })
+      }
+      if (fs.existsSync(cacheModules)) {
+        fs.symlinkSync(cacheModules, target, process.platform === 'win32' ? 'junction' : 'dir')
+        return true
+      }
+    } catch { /* dependency preparation is best-effort; verification reports actual test results */ }
+    return false
+  }
+
+  /** Fast-forward the user's local workspace after a successful local merge; never overwrite dirty work. */
+  async syncLocalSource(mission, sha, branch) {
+    if (mission.repo.provider !== 'local') return { synced: false, reason: 'not-local' }
+    const source = path.resolve(mission.repo.path || '')
+    if (!source || !fs.existsSync(path.join(source, '.git'))) return { synced: false, reason: 'not-git' }
+    const status = await this.run(['-C', source, 'status', '--porcelain=v1'], { timeoutMs: 30000 })
+    if (status.stdout.trim()) return { synced: false, reason: 'working-tree-dirty' }
+    let current = ''
+    try { current = (await this.run(['-C', source, 'symbolic-ref', '--short', 'HEAD'], { timeoutMs: 15000 })).stdout.trim() } catch { current = '' }
+    if (current !== branch) return { synced: false, reason: `branch-mismatch:${current || 'detached'}` }
+    await this.run(['-C', source, 'fetch', this.mirrorPath(mission), `refs/heads/${branch}`], { timeoutMs: 30000 })
+    try {
+      await this.run(['-C', source, '-c', 'user.name=Mission Tower', '-c', 'user.email=mission-tower@local', 'merge', '--ff-only', sha], { timeoutMs: 60000 })
+    } catch { return { synced: false, reason: 'not-fast-forward' } }
+    const head = (await this.run(['-C', source, 'rev-parse', 'HEAD'], { timeoutMs: 15000 })).stdout.trim()
+    return { synced: head === sha, path: source, branch, sha: head }
   }
 
   /** Push a control-plane branch to its GitHub remote without exposing the token in argv or files. */
@@ -180,6 +262,7 @@ export class GitBroker {
     fs.mkdirSync(path.dirname(dir), { recursive: true })
     if (fs.existsSync(dir)) await this.removeWorktree(mission, dir)
     await this.run(['-C', mirrorPath, 'worktree', 'add', '-b', branch, dir, baseSha], { timeoutMs: 60000 })
+    this.linkLocalDependencies(mission, dir)
     return { worktreePath: dir, branch, baseSha, mirrorPath }
   }
 
@@ -238,6 +321,7 @@ export class GitBroker {
     const dir = path.join(this.verifyRoot, mission.id, `${change.id}-${Date.now().toString(36)}`)
     fs.mkdirSync(path.dirname(dir), { recursive: true })
     await this.run(['-C', mirror, 'worktree', 'add', '--detach', dir, change.headSha], { timeoutMs: 60000 })
+    this.linkLocalDependencies(mission, dir)
     return dir
   }
 

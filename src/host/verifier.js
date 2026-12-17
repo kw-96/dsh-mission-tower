@@ -60,6 +60,7 @@ export class Verifier {
     const worktree = await this.git.createVerifyWorktree(mission, change)
     const gates = []
     try {
+      await this.git.prepareNodeDependencies(mission, worktree)
       const criteria = Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria : []
       let executable = 0
       for (const [index, criterion] of criteria.entries()) {

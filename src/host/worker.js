@@ -4,6 +4,10 @@ import { estimateTokens, safeMessage, TowerError } from './util.js'
 
 function buildWorkerPrompt(mission, task) {
   const criteria = (task.acceptanceCriteria || []).map((item, index) => `${index + 1}. ${item.text}`).join('\n')
+  const extra = []
+  if (mission.existingProject || mission.repo?.provider === 'github') extra.push('- 这是已有项目：先阅读现有代码、测试与文档，沿用现有技术栈、结构和风格，做聚焦、可验证的增量优化，不要重写整个项目。')
+  if (mission.experience?.type === 'internal' || mission.experience?.type === 'none') extra.push('- 这个项目没有网页体验入口；请以现有测试、构建与代码质量为验证依据，改动后运行相关项目测试。')
+  if (mission.repo?.provider === 'github') extra.push('- 这是 GitHub 仓库的受管副本；控制面会推送分支、创建 PR、验证并合并，你只需修改当前工作树。')
   return [
     '你是任务塔（Mission Tower）的隔离 Worker，在一个受控 Git 工作树中完成一个明确任务。',
     '',
@@ -16,6 +20,7 @@ function buildWorkerPrompt(mission, task) {
     `任务说明：\n${task.description}`,
     `验收标准：\n${criteria || '（见任务说明）'}`,
     '',
+    ...(extra.length ? ['已有项目约定：', ...extra, ''] : []),
     '执行约束：',
     '- 只修改当前工作目录内的项目文件，且只改与本任务相关的部分；受保护路径（.git、.github/workflows、.env、密钥等）不可修改。',
     '- 不运行 git push、不创建 PR、不合并、不部署，也不访问任何凭据；控制面会独立验证你的改动并完成交付。',

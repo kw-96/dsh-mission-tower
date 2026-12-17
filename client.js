@@ -76,6 +76,14 @@ window.__ModuleLoader__.load({
 .mt-input::placeholder,.mt-textarea::placeholder{color:var(--t-ink3)}
 .mt-input:focus,.mt-textarea:focus{border-color:var(--t-brand);box-shadow:0 0 0 3px color-mix(in srgb,var(--t-brand) 16%,transparent)}
 .mt-textarea{min-height:112px;line-height:1.6}
+.mt-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px}
+.mt-chips-label{font-size:12px;color:var(--t-ink2);margin-right:2px}
+.mt-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--t-border);background:var(--t-surface);color:var(--t-ink);border-radius:999px;padding:5px 11px;font:inherit;font-size:12.5px;cursor:pointer;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mt-chip:hover:not(:disabled){border-color:var(--t-border2);background:var(--t-surface2)}
+.mt-chip.active{border-color:var(--t-brand);color:var(--t-brand);background:color-mix(in srgb,var(--t-brand) 10%,transparent)}
+.mt-chip:disabled{opacity:.55;cursor:default}
+.mt-chip-tag{font-size:10.5px;color:var(--t-ink3);font-weight:600}
+.mt-chip.active .mt-chip-tag{color:var(--t-brand)}
 .mt-subinput{margin-top:10px}
 .mt-form-actions{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}
 .mt-form-hint{margin:12px 2px 0;color:var(--t-ink3);font-size:12.5px}
@@ -188,13 +196,13 @@ window.__ModuleLoader__.load({
       delivered_internal: ['已完成', 'ok'],
     }
 
-    function friendlyEvent(event, tasks) {
+    function friendlyEvent(event, tasks, isInternal = false) {
       const d = event.data || {}
       const task = tasks.find(item => item.id === d.taskId)
       const title = d.title || task?.title || ''
       switch (event.type) {
         case 'mission/launched': return '任务塔开始工作'
-        case 'mission/resting': return '暂时没有新任务，任务塔在休息，等待新反馈'
+        case 'mission/resting': return isInternal ? '暂时没有新任务，任务塔在休息' : '暂时没有新任务，任务塔在休息，等待新反馈'
         case 'mission/resumed': return '发现新工作，继续自动运行'
         case 'task/created': return `新任务：${truncate(title, 70)}`
         case 'task/attempt_started': return '开始动手实现'
@@ -206,7 +214,10 @@ window.__ModuleLoader__.load({
         case 'task/observing': return '正在观察真实使用效果'
         case 'release/observed': return d.verdict === 'rolled_back' ? '发现体验回退，已自动回滚' : '效果验证通过'
         case 'release/rolled_back': return '已自动回滚到上一版'
-        case 'task/closed': return d.outcome === 'rolled_back' ? '已回滚并记录经验' : '一项改进已完成'
+        case 'task/closed': return d.outcome === 'rolled_back' ? '已回滚并记录经验' : d.outcome === 'delivered_internal' ? '项目优化已完成' : '一项改进已完成'
+        case 'workspace/synced': return '改动已同步回你的工作区'
+        case 'workspace/sync_skipped': return d.reason === 'working-tree-dirty' ? '工作区有未提交改动，未自动同步' : null
+        case 'repo/inspected': return null
         case 'finding/created': return `从体验中发现：${truncate(title, 60)}`
         case 'experiment/created': return '开始尝试一项新改进'
         case 'experiment/decided': return `实验结果：${d.outcome === 'adopted' ? '有效，已保留' : '效果不理想，已回退'}`
@@ -223,9 +234,9 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function CharterForm({ api, onCreated, onCancel, hero }) {
+    function CharterForm({ api, onCreated, onCancel, hero, workspaces = [], initialProject = '' }) {
       const [intent, setIntent] = useState('')
-      const [repoPath, setRepoPath] = useState('')
+      const [repoPath, setRepoPath] = useState(initialProject)
       const [busy, setBusy] = useState('')
       const [error, setError] = useState('')
       const textareaRef = useRef(null)
@@ -267,13 +278,20 @@ window.__ModuleLoader__.load({
           onCancel ? h('button', { type: 'button', className: 'mt-btn mt-btn-ghost mt-btn-sm', style: { marginLeft: 'auto' }, onClick: onCancel, disabled: busyNow }, '取消') : null),
         h('textarea', {
           ref: textareaRef, className: 'mt-textarea', value: intent, disabled: busyNow,
-          placeholder: '一句话说说你想做什么，例如：做一个记录每日专注事项的小工具',
+          placeholder: '一句话说说你想做什么，例如：完善这个项目的说明文档，或做一个记录每日专注事项的小工具',
           'aria-label': '想做什么', onChange: e => setIntent(e.target.value),
           onKeyDown: e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') start(e) },
         }),
+        workspaces.length ? h('div', { className: 'mt-chips', role: 'group', 'aria-label': 'DSH 工作区' },
+          h('span', { className: 'mt-chips-label' }, '已有项目'),
+          workspaces.slice(0, 8).map(workspace => h('button', {
+            key: workspace.id, type: 'button', disabled: busyNow, title: workspace.path,
+            className: 'mt-chip' + (repoPath.trim() === workspace.path ? ' active' : ''),
+            onClick: () => setRepoPath(repoPath.trim() === workspace.path ? '' : workspace.path),
+          }, workspace.title, workspace.github ? h('span', { className: 'mt-chip-tag' }, 'GitHub') : workspace.hasIndexHtml ? h('span', { className: 'mt-chip-tag' }, '可预览') : null))) : null,
         h('input', {
           className: 'mt-input mt-subinput', value: repoPath, disabled: busyNow, spellCheck: false,
-          placeholder: '已有项目？填文件夹路径（可选，留空自动新建）', 'aria-label': '项目文件夹（可选）',
+          placeholder: '也可粘贴 GitHub 仓库链接或本地路径（留空新建项目）', 'aria-label': '已有项目路径或 GitHub 链接（可选）',
           onChange: e => setRepoPath(e.target.value),
         }),
         h('div', { className: 'mt-form-actions' },
@@ -282,7 +300,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'mt-btn mt-btn-lg', disabled: busyNow, onClick: demo },
             busy === 'demo' ? h('span', { className: 'mt-spinner' }) : null, busy === 'demo' ? '正在准备示例…' : '先看示例')),
         error ? h('p', { className: 'mt-error', role: 'alert' }, error) : null,
-        hero ? h('p', { className: 'mt-form-hint' }, '按下开始后，任务塔会自动实现、验证、发布。你只需要去体验。') : null)
+        hero ? h('p', { className: 'mt-form-hint' }, '已有项目会自动识别、验证并同步；新项目会自动实现并发布体验。') : null)
     }
 
     function Modal({ title, text, confirmLabel, onConfirm, onCancel, busy }) {
@@ -325,7 +343,11 @@ window.__ModuleLoader__.load({
       const canExperience = !!url && hasRelease
       const status = mission.status
       const alive = status === 'running' || status === 'resting'
+      const isInternal = mission.experience?.type === 'internal' || mission.experience?.type === 'none'
       const adopted = mission.metrics?.validatedImprovements || 0
+      const completedCount = tasks.filter(task => task.state === 'closed').length
+      const improvements = isInternal ? completedCount : adopted
+      const tabs = isInternal ? [['progress', '进展'], ['settings', '设置']] : [['progress', '进展'], ['feedback', '反馈'], ['settings', '设置']]
       const horizon = Number(mission.metrics?.autonomyHorizonDays || 0)
       const hours = horizon * 24
       const horizonText = horizon >= 1 ? `${horizon.toFixed(horizon >= 10 ? 0 : 1)} 天` : hours >= 1 ? `${Math.floor(hours)} 小时` : '刚刚开始'
@@ -343,7 +365,7 @@ window.__ModuleLoader__.load({
 
       const activity = []
       for (const event of events) {
-        const text = friendlyEvent(event, tasks)
+        const text = friendlyEvent(event, tasks, isInternal)
         if (!text) continue
         activity.push({ key: event.id, text, time: relativeTime(event.createdAt) })
         if (activity.length >= 6) break
@@ -360,18 +382,25 @@ window.__ModuleLoader__.load({
         showError ? h('div', { className: 'mt-banner err', role: 'alert' }, showError) : null,
         h('section', { className: 'mt-hero' },
           h('div', { style: { minWidth: 0 } },
-            h('div', { className: 'mt-eyebrow' }, '体验入口' + (mission.name ? ' · ' + truncate(mission.name, 24) : '')),
-            h('h2', null, canExperience ? (alive ? '现在就可以用' : status === 'paused' ? '已暂停自动运行' : status === 'stopped' ? '已停止自动运行' : '现在就可以用') : '正在准备体验'),
-            h('p', null, canExperience ? '你在使用中的感受，会自动变成下一轮改进。' : '任务塔正在自动完成并发布，马上就好。')),
-          h('div', { className: 'mt-actions' },
-            canExperience ? h('a', { className: 'mt-btn mt-btn-primary mt-btn-lg', href: url, target: '_blank', rel: 'noreferrer' }, '打开体验', h(Icon, { name: 'arrow', size: 15 }))
-              : h('span', { className: 'mt-muted' }, '体验页准备中…'))),
+            h('div', { className: 'mt-eyebrow' }, (isInternal ? '项目优化' : '体验入口') + (mission.name ? ' · ' + truncate(mission.name, 24) : '')),
+            h('h2', null, isInternal
+              ? (alive ? (tasks.some(task => !['closed', 'parked'].includes(task.state)) ? '正在自动优化' : improvements > 0 ? '已同步更新' : '已接入，准备优化') : status === 'paused' ? '已暂停自动运行' : status === 'stopped' ? '已停止自动运行' : '优化完成')
+              : (canExperience ? (alive ? '现在就可以用' : status === 'paused' ? '已暂停自动运行' : status === 'stopped' ? '已停止自动运行' : '现在就可以用') : '正在准备体验')),
+            h('p', null, isInternal
+              ? (mission.repo?.provider === 'github' ? '改动会通过真实测试验证，并自动提交 PR、检查与合并。' : '改动会通过现有项目测试验证，并自动同步到你的工作区。')
+              : (canExperience ? '你在使用中的感受，会自动变成下一轮改进。' : '任务塔正在自动完成并发布，马上就好。'))),
+          isInternal
+            ? h('div', { className: 'mt-actions' },
+              h('button', { type: 'button', className: 'mt-btn mt-btn-primary mt-btn-lg', onClick: () => onNew(mission.repo?.provider === 'github' ? `https://github.com/${mission.repo.slug}` : mission.repo?.path || '') }, '继续优化'))
+            : h('div', { className: 'mt-actions' },
+              canExperience ? h('a', { className: 'mt-btn mt-btn-primary mt-btn-lg', href: url, target: '_blank', rel: 'noreferrer' }, '打开体验', h(Icon, { name: 'arrow', size: 15 }))
+                : h('span', { className: 'mt-muted' }, '体验页准备中…'))),
         h('div', { className: 'mt-stats' },
-          h('div', { className: 'mt-stat' }, h('b', null, adopted), h('span', null, '已自主改进')),
+          h('div', { className: 'mt-stat' }, h('b', null, improvements), h('span', null, isInternal ? '已完成优化' : '已自主改进')),
           h('div', { className: 'mt-stat' }, h('b', null, horizonText), h('span', null, '持续自动运行')),
           h('div', { className: 'mt-stat' }, h('b', null, routine), h('span', null, '需要你操作'))),
         h('div', { className: 'mt-tabs', role: 'tablist' },
-          [['progress', '进展'], ['feedback', '反馈'], ['settings', '设置']].map(([id, label]) =>
+          tabs.map(([id, label]) =>
             h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': tab === id, className: 'mt-tab' + (tab === id ? ' active' : ''), onClick: () => setTab(id) }, label))),
         tab === 'progress' ? h(React.Fragment, null,
           h('div', { className: 'mt-card' },
@@ -382,7 +411,7 @@ window.__ModuleLoader__.load({
                 return h('div', { key: task.id, className: 'mt-task' },
                   h('div', { className: 'mt-task-main' },
                     h('div', { className: 'mt-task-title' }, task.title),
-                    task.outcome === 'adopted' ? h('div', { className: 'mt-task-sub' }, '已采纳') : task.outcome === 'rolled_back' ? h('div', { className: 'mt-task-sub' }, '已回滚') : null),
+                    task.outcome === 'adopted' ? h('div', { className: 'mt-task-sub' }, '已采纳') : task.outcome === 'rolled_back' ? h('div', { className: 'mt-task-sub' }, '已回滚') : task.outcome === 'delivered_internal' ? h('div', { className: 'mt-task-sub' }, isInternal ? '已同步到项目' : '已完成') : null),
                   h(Pill, { tone }, label))
               })),
           h('div', { className: 'mt-card' },
@@ -434,6 +463,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [missionId, setMissionId] = useState(null)
       const [showNew, setShowNew] = useState(false)
+      const [newProject, setNewProject] = useState('')
       const [actionBusy, setActionBusy] = useState(false)
       const [actionError, setActionError] = useState('')
 
@@ -452,7 +482,7 @@ window.__ModuleLoader__.load({
       }, [load])
 
       const onCreated = useCallback(mission => {
-        setShowNew(false); setActionError(''); setError('')
+        setShowNew(false); setNewProject(''); setActionError(''); setError('')
         setMissionId(mission.id)
         load(mission.id)
       }, [load])
@@ -488,16 +518,16 @@ window.__ModuleLoader__.load({
               missions.length > 1 ? h('select', { className: 'mt-select', value: currentId, 'aria-label': '切换项目', onChange: e => onSelect(e.target.value) },
                 missions.map(m => h('option', { key: m.id, value: m.id }, m.name))) : null,
               hasMission ? h(Pill, { tone: pill.tone }, h('span', { className: 'mt-dot' }), pill.text) : null,
-              hasMission && !showNew ? h('button', { type: 'button', className: 'mt-btn mt-btn-ghost mt-btn-sm', onClick: () => { setActionError(''); setShowNew(true) } }, h(Icon, { name: 'plus', size: 14 }), '新立项') : null)),
+              hasMission && !showNew ? h('button', { type: 'button', className: 'mt-btn mt-btn-ghost mt-btn-sm', onClick: () => { setActionError(''); setNewProject(''); setShowNew(true) } }, h(Icon, { name: 'plus', size: 14 }), '新立项') : null)),
           error && snap ? h('div', { className: 'mt-banner err', role: 'alert' }, error) : null,
           !hasMission ? h('div', { className: 'mt-center' },
-            h('h2', null, '想让任务塔帮你做什么？'),
-            h('p', { className: 'lead' }, '说一句话就行，剩下的交给它。'),
-            h(CharterForm, { api, onCreated, hero: true }))
+            h('h2', null, '想让任务塔帮你优化什么？'),
+            h('p', { className: 'lead' }, '选择已有项目，或说一句话新建。'),
+            h(CharterForm, { api, onCreated, hero: true, workspaces: snap.workspaces || [] }))
             : showNew ? h('div', { style: { maxWidth: '680px', margin: '0 auto' } },
-              h(CharterForm, { api, onCreated, onCancel: () => setShowNew(false) }))
-            : h(MissionView, { snap, onAction, onNew: () => setShowNew(true), onSelect, busyAction: actionBusy, actionError }),
-          h('div', { className: 'mt-footer' }, '人类只负责立项与体验 · 其余由任务塔自动完成')))
+              h(CharterForm, { api, onCreated, onCancel: () => setShowNew(false), workspaces: snap.workspaces || [], initialProject: newProject }))
+            : h(MissionView, { snap, onAction, onNew: seed => { setActionError(''); setNewProject(seed || ''); setShowNew(true) }, onSelect, busyAction: actionBusy, actionError }),
+          h('div', { className: 'mt-footer' }, '立项交给任务塔 · 你只需体验或验收')))
     }
 
     function MissionTowerPage({ api }) {

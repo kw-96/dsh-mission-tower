@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { MissionTowerService } from '../src/host/service.js'
+import { parseGitHubInput } from '../src/host/charter.js'
 
 function request(url, { method = 'GET', body } = {}) {
   return new Promise((resolve, reject) => {
@@ -395,7 +396,8 @@ test('一句话立项：已有普通文件夹自动初始化 Git 并识别验证
     assert.equal(created.mission.repo.path, path.resolve(dir))
     assert.ok(fs.existsSync(path.join(dir, '.git')))
     assert.deepEqual(created.mission.verification.commands, ['node scripts/verify.mjs'])
-    assert.ok(fs.existsSync(path.join(dir, '.gitignore')))
+    assert.ok(fs.readFileSync(path.join(dir, '.git', 'info', 'exclude'), 'utf8').includes('node_modules/'))
+    assert.equal(fs.existsSync(path.join(dir, '.gitignore')), false)
   } finally { await service.stop() }
 })
 
@@ -412,5 +414,90 @@ test('零配置探针端口被占用时自动改用可用端口', async () => {
   } finally {
     await service.stop()
     await new Promise(resolve => blocker.close(resolve))
+  }
+})
+
+test('已有代码项目：自动识别内部模式、运行现有验证、合并后同步回工作区', async () => {
+  const runtime = {
+    available: () => ({ ok: true, detail: 'existing project fixture' }),
+    async runAttempt({ worktree }) {
+      fs.appendFileSync(path.join(worktree, 'README.md'), '\n优化后补充：支持一句话立项与已有项目迭代。\n')
+      return { ok: true, text: '已补充 README', stopReason: 'end_turn', logs: [], usage: { tokens: 20 } }
+    },
+  }
+  const { service } = await createService({ runtime })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mission-tower-existing-project-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'README.md'), '# 已有代码项目\n')
+    fs.writeFileSync(path.join(dir, 'scripts', 'verify.mjs'), "import fs from 'node:fs'; if (!fs.existsSync('README.md')) process.exit(1); console.log('existing project verify ok')\n")
+    const created = await service.createMission({ intent: '完善这个已有项目的说明文档', repoPath: dir }, { launch: true })
+    assert.equal(created.ready, true)
+    assert.equal(created.mission.existingProject, true)
+    assert.equal(created.mission.experience.type, 'internal')
+    assert.deepEqual(created.mission.verification.commands, ['node scripts/verify.mjs'])
+    const snap = await waitFor(service, s => s.tasks[0]?.state === 'closed', 12000)
+    assert.equal(snap.tasks[0].outcome, 'delivered_internal')
+    assert.equal(snap.releases.length, 0)
+    assert.match(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), /已有项目迭代/)
+    assert.ok(snap.events.some(event => event.type === 'workspace/synced'))
+  } finally { await service.stop() }
+})
+
+test('已有静态项目自动识别静态体验入口', async () => {
+  const { service } = await createService()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mission-tower-existing-static-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><h1>Existing App</h1>')
+    fs.writeFileSync(path.join(dir, 'README.md'), '# Existing static\n')
+    const created = await service.createMission({ intent: '优化这个已有页面的首屏文案', repoPath: dir }, { launch: false })
+    assert.equal(created.ready, true)
+    assert.equal(created.mission.existingProject, true)
+    assert.equal(created.mission.experience.type, 'static-site')
+    assert.equal(created.mission.experience.entryPath, 'index.html')
+  } finally { await service.stop() }
+})
+
+test('GitHub 仓库输入解析与 DSH 工作区列表读取', async () => {
+  assert.deepEqual(parseGitHubInput('https://github.com/kw-96/dsh-pr-tower'), { owner: 'kw-96', repo: 'dsh-pr-tower' })
+  assert.deepEqual(parseGitHubInput('https://github.com/kw-96/dsh-pr-tower.git'), { owner: 'kw-96', repo: 'dsh-pr-tower' })
+  assert.deepEqual(parseGitHubInput('git@github.com:kw-96/dsh-pr-tower.git'), { owner: 'kw-96', repo: 'dsh-pr-tower' })
+  assert.deepEqual(parseGitHubInput('kw-96/dsh-pr-tower'), { owner: 'kw-96', repo: 'dsh-pr-tower' })
+  assert.equal(parseGitHubInput('/home/user/project'), null)
+  assert.equal(parseGitHubInput('E:\\KW\\Git\\project'), null)
+  const { service } = await createService()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mission-tower-dsh-ws-'))
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true })
+    fs.writeFileSync(path.join(dir, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/kw-96/dsh-pr-tower.git\n')
+    fs.writeFileSync(path.join(dir, 'index.html'), '<h1>ws</h1>')
+    service.ctx = { ...service.ctx, get: name => name === 'workspaceRegistry' ? { list: () => [{ id: 'ws1', title: 'pr-tower-demo', path: dir }] } : undefined }
+    const workspaces = service.listWorkspaces()
+    assert.equal(workspaces.length, 1)
+    assert.equal(workspaces[0].title, 'pr-tower-demo')
+    assert.equal(workspaces[0].isGit, true)
+    assert.equal(workspaces[0].github, 'kw-96/dsh-pr-tower')
+    assert.equal(workspaces[0].hasIndexHtml, true)
+  } finally { await service.stop() }
+})
+
+test('GitHub 链接立项：识别仓库并读取默认分支', async () => {
+  const { service } = await createService()
+  const originalFetch = globalThis.fetch
+  try {
+    service.resolveGitHubToken = async () => 'test-token-not-logged'
+    globalThis.fetch = async (url, options) => {
+      if (String(url).includes('/repos/demo/repo')) return new Response(JSON.stringify({ full_name: 'demo/repo', default_branch: 'develop', private: false, permissions: { pull: true, push: true } }), { status: 200, headers: { 'content-type': 'application/json' } })
+      throw new Error(`unexpected fetch ${url}`)
+    }
+    const created = await service.createMission({ intent: '优化这个 GitHub 仓库的文档与体验', repoPath: 'https://github.com/demo/repo' }, { launch: false })
+    assert.equal(created.mission.repo.provider, 'github')
+    assert.equal(created.mission.repo.owner, 'demo')
+    assert.equal(created.mission.repo.repo, 'repo')
+    assert.equal(created.mission.repo.defaultBranch, 'develop')
+    assert.equal(created.mission.existingProject, true)
+  } finally {
+    globalThis.fetch = originalFetch
+    await service.stop()
   }
 })
