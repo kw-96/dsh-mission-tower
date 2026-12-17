@@ -10,16 +10,16 @@
 
 要求 **DeepSeek Harness `>=0.3.0-rc.2 <0.4.0`**（已在 0.3.0-rc.2 实测）与 **Node.js ≥ 24**。零 npm 运行时依赖、无需构建步骤。
 
-- **DSH 插件市场（dshmarket）**：在市场的「发现」页搜索 **任务塔** 或 `dsh-mission-tower`，按卡片提示安装并启用。
-- **npm 包**：在 DSH 的 **Plugins → Add plugin** 填入 `dsh-mission-tower@0.1.0`，或执行：
+- **DSH 插件市场（dshmarket）**：市场收录后可在「发现」页搜索 **任务塔** 或 `dsh-mission-tower`，按卡片提示安装并启用。
+- **npm 包**：在 DSH 的 **Plugins → Add plugin** 填入 `dsh-mission-tower@0.1.1`，或执行：
 
   ```bash
-  dsh plugin --profile <专用profile> add dsh-mission-tower@0.1.0
+  dsh plugin --profile <专用profile> add dsh-mission-tower@0.1.1
   ```
 
   pnpm 在首次发布后的前 24 小时内可能仍解析不到最新版，此时请写明确版本号；之后可以直接用 `dsh-mission-tower` 获取最新版。
 - **GitHub 源码**：`dsh plugin --profile <专用profile> add github:kw-96/dsh-mission-tower`
-- **预构建包**：[Releases](https://github.com/kw-96/dsh-mission-tower/releases) 提供 `dsh-mission-tower-0.1.0.tgz`，可在 **Plugins → Add plugin** 中安装。
+- **预构建包**：[Releases](https://github.com/kw-96/dsh-mission-tower/releases) 提供 `dsh-mission-tower-0.1.1.tgz`，可在 **Plugins → Add plugin** 中安装。
 
 > 仅给 profile 换名字不会隔离数据。建议安装到**独立 `DSH_HOME` 的专用实例**，或至少为它配置独立的 `stateDir`；不要和正在使用的桌面 profile 共用自治账本。安装后打开左侧栏的 **任务塔**，无需手写 YAML。
 
