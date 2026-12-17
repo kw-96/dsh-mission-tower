@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import { execFile } from 'node:child_process'
 import { resolveConfig } from './config.js'
 import { openStore } from './store.js'
@@ -34,8 +35,9 @@ export class MissionTowerService {
     this.timer = null
     this.active = new Map()
     this.attemptControllers = new Map()
+    this.launching = new Map()
     this.leader = false
-    this.runtime = { stopped: false, ticking: false, tickCount: 0, lastTickAt: null, lastError: null, externalStop: false, workerAvailable: null, workerDetail: '', leader: false, startedAt: null }
+    this.runtime = { stopped: false, ticking: false, tickCount: 0, lastTickAt: null, lastError: null, experienceError: null, externalStop: false, workerAvailable: null, workerDetail: '', leader: false, startedAt: null }
   }
 
   log(level, message) {
@@ -71,9 +73,11 @@ export class MissionTowerService {
     try {
       this.experience = this.injectedExperience || new ExperienceServer(this)
       await this.experience.start()
+      this.runtime.experienceError = null
     } catch (error) {
-      this.runtime.lastError = `体验探针服务启动失败：${safeMessage(error)}`
-      this.log('warn', this.runtime.lastError)
+      this.runtime.experienceError = `体验探针服务启动失败：${safeMessage(error)}`
+      this.runtime.lastError = this.runtime.experienceError
+      this.log('warn', this.runtime.experienceError)
       this.experience = null
     }
     if (this.config.autoTick) this.schedule(1500)
@@ -94,6 +98,7 @@ export class MissionTowerService {
     if (this.runtime.stopped) return
     this.runtime.stopped = true
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
+    if (this.ready) { try { await this.ready } catch { /* init failure is handled by init caller */ } }
     this.abortAllWork('Host 正在停止，中止在途 Worker')
     try { await Promise.race([Promise.allSettled([...this.active.values()]), new Promise(resolve => setTimeout(resolve, 3500))]) } catch { /* ignore */ }
     try { await this.experience?.stop?.() } catch { /* ignore */ }
@@ -113,7 +118,29 @@ export class MissionTowerService {
       error.pauseSafe = true
       throw error
     }
+    if (!riskAllowed(task.riskTier, mission.autonomy?.currentAllowance?.riskTier)) {
+      const reason = `风险等级 ${task.riskTier} 超出当前自治授权 ${mission.autonomy?.currentAllowance?.riskTier || '未知'}`
+      this.parkTask(task, mission, reason)
+      const error = new TowerError(reason, 'TASK_PARKED')
+      error.parkedSafe = true
+      throw error
+    }
     return mission
+  }
+
+  parkTask(task, mission, reason) {
+    const existing = this.store.get('task', task.id)
+    if (!existing || existing.state === 'parked') return
+    this.store.update('task', task.id, current => ({ ...current, state: 'parked', lastError: truncate(reason, 800), currentAttemptId: null }))
+    const gapId = `gap_${task.id}`
+    if (!this.store.get('gap', gapId)) {
+      this.store.put('gap', gapId, {
+        id: gapId, missionId: mission.id, code: 'AUTONOMY_LIMIT', taskId: task.id,
+        title: '任务超出当前自治授权风险等级', description: `任务「${task.title}」${reason}；系统将在授权上限内按预注册证据自动升档，或保持该任务停车。`,
+        blocking: false, createdAt: nowIso(),
+      })
+    }
+    this.event(mission.id, 'task/parked', { taskId: task.id, reason: truncate(reason, 300) })
   }
 
   abortMissionWork(missionId, reason = 'Mission 已暂停/停止') {
@@ -179,16 +206,39 @@ export class MissionTowerService {
     const file = path.join(dir, `ledger-${stamp}-${reason}-${Math.random().toString(36).slice(2, 6)}.db`)
     this.store.backupTo(file)
     const bytes = fs.statSync(file).size
+    try {
+      const backups = fs.readdirSync(dir).filter(name => /^ledger-.*\.db$/.test(name)).map(name => ({ name, mtime: fs.statSync(path.join(dir, name)).mtimeMs })).sort((a, b) => b.mtime - a.mtime)
+      for (const stale of backups.slice(20)) fs.rmSync(path.join(dir, stale.name), { force: true })
+    } catch { /* retention is best effort */ }
     this.store.addEvent(null, 'backup/created', { file: path.basename(file), bytes, reason })
     return { file, bytes, createdAt: nowIso() }
   }
 
   async preflightInput(input) {
     await this.init()
-    const prepared = await this.ensureProjectRepo(input)
-    const charter = compileCharter(prepared, this.config)
-    const mission = buildMissionRecord(charter, this.config)
-    return this.runPreflight(mission)
+    if (!input || typeof input !== 'object' || !String(input.intent || input.goal || '').trim()) throw new TowerError('请填写项目初心 / 意图', 'CHARTER_INTENT_REQUIRED')
+    const repoObj = input.repo && typeof input.repo === 'object' ? input.repo : null
+    const rawSource = String(input.repoPath || (typeof input.repo === 'string' ? input.repo : '') || input.project || input.repoUrl || repoObj?.url || repoObj?.path || '').trim()
+    let tempDir = null
+    let prepared = input
+    try {
+      if (parseGitHubInput(rawSource) || repoObj?.provider === 'github') {
+        prepared = await this.ensureProjectRepo(input)
+      } else if (!rawSource) {
+        // Read-only preflight for a not-yet-created project: use a disposable synthetic repo, never touch the workspace.
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mission-tower-preflight-'))
+        fs.mkdirSync(path.join(tempDir, '.git'))
+        prepared = { ...input, repoPath: tempDir, repoExisting: false, repo: { provider: 'local', path: tempDir, defaultBranch: 'main' } }
+      } else {
+        const repoPath = path.resolve(rawSource)
+        prepared = { ...input, repoPath, repoExisting: fs.existsSync(path.join(repoPath, '.git')), repo: { provider: 'local', path: repoPath, defaultBranch: input.repo?.defaultBranch || 'main' } }
+      }
+      const charter = compileCharter(prepared, this.config)
+      const mission = buildMissionRecord(charter, this.config)
+      return await this.runPreflight(mission)
+    } finally {
+      if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+    }
   }
 
   /**
@@ -216,11 +266,24 @@ export class MissionTowerService {
       return { ...input, repoPath: '', repoExisting: true, repoProvider: 'github', repo: { provider: 'github', owner: githubRef.owner, repo: githubRef.repo, slug, defaultBranch: info.defaultBranch || repoObj?.defaultBranch || 'main' } }
     }
     const provider = String(repoObj?.provider || input.repoProvider || this.config.forge.defaultProvider || 'local').toLowerCase()
-    if (provider === 'github' && (repoObj?.owner || input.owner || input.repoSlug)) {
-      const slug = repoObj?.slug || (repoObj?.owner && repoObj?.repo ? `${repoObj.owner}/${repoObj.repo}` : input.repoSlug)
-      const [owner, repo] = String(slug || '').split('/')
-      if (!owner || !repo) throw new TowerError('GitHub 仓库需要 owner/repo 形式', 'CHARTER_REPO_INVALID')
-      return { ...input, repoExisting: true, repoProvider: 'github', repo: { provider: 'github', owner, repo, slug: `${owner}/${repo}`, defaultBranch: repoObj?.defaultBranch || 'main' } }
+    const structuredSlug = repoObj?.slug
+      || (repoObj?.owner && (repoObj?.repo || repoObj?.repoName) ? `${repoObj.owner}/${repoObj.repo || repoObj.repoName}` : '')
+      || input.repoSlug
+      || (input.owner && input.repoName ? `${input.owner}/${input.repoName}` : '')
+    if (provider === 'github' || repoObj?.owner || input.owner) {
+      const parts = String(structuredSlug || '').split('/')
+      if (parts.length !== 2 || parts.some(part => !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(part))) throw new TowerError('GitHub 仓库需要合法的 owner/repo 形式', 'CHARTER_REPO_INVALID')
+      const [owner, repo] = parts
+      const cfg = this.config.forge.github
+      const token = await this.resolveGitHubToken(cfg.tokenEnv, cfg.credentialRef)
+      if (!token) throw new TowerError('GitHub 仓库需要授权：请先在本机运行 gh auth login，或在 DSH 凭据中配置 MISSION_TOWER_GITHUB_TOKEN', 'GITHUB_AUTH_REQUIRED')
+      let info
+      try {
+        info = await new GitHubClient({ apiBaseUrl: cfg.apiBaseUrl, token }).getRepo(owner, repo)
+      } catch (error) {
+        throw new TowerError(`无法访问 GitHub 仓库 ${owner}/${repo}：${safeMessage(error)}`, 'GITHUB_REPO_UNAVAILABLE')
+      }
+      return { ...input, repoExisting: true, repoProvider: 'github', repo: { provider: 'github', owner, repo, slug: `${owner}/${repo}`, defaultBranch: info.defaultBranch || repoObj?.defaultBranch || 'main' } }
     }
     let repoPath = rawSource
     const autoNew = !repoPath
@@ -295,10 +358,11 @@ export class MissionTowerService {
     await this.init()
     if (!this.store) throw new TowerError('账本不可用', 'STORE_UNAVAILABLE')
     if (!this.leader) throw new TowerError('当前实例不是 leader，不能写入控制面', 'NOT_LEADER')
+    if (!input || typeof input !== 'object' || !String(input.intent || input.goal || '').trim()) throw new TowerError('请填写项目初心 / 意图', 'CHARTER_INTENT_REQUIRED')
     const prepared = await this.ensureProjectRepo(input)
     const charter = compileCharter(prepared, this.config)
     const mission = buildMissionRecord(charter, this.config)
-    if (Number(input.releaseObservationWindowMs) > 0) mission.releaseObservationMs = Number(input.releaseObservationWindowMs)
+    if (Number.isFinite(Number(input.releaseObservationWindowMs)) && Number(input.releaseObservationWindowMs) > 0) mission.releaseObservationMs = Math.min(2147483647, Math.floor(Number(input.releaseObservationWindowMs)))
     this.store.put('mission', mission.id, mission)
     this.event(mission.id, 'mission/created', { name: mission.name, charterHash: mission.charterHash, intent: mission.intent })
     const preflight = await this.runPreflight(mission)
@@ -316,29 +380,42 @@ export class MissionTowerService {
   async launchMission(id) {
     await this.init()
     if (!this.leader) throw new TowerError('当前实例不是 leader，不能启动 Mission', 'NOT_LEADER')
+    if (this.launching.has(id)) return this.launching.get(id)
+    const pending = this._launchMission(id).finally(() => { this.launching.delete(id) })
+    this.launching.set(id, pending)
+    return pending
+  }
+
+  async _launchMission(id) {
     let mission = this.store.get('mission', id)
     if (!mission) throw new TowerError('Mission 不存在', 'MISSION_NOT_FOUND')
     if (mission.status === 'stopped') throw new TowerError('已停止的 Mission 需由人类先恢复授权', 'MISSION_STOPPED')
-    const preflight = await this.runPreflight(mission)
-    mission = this.store.update('mission', id, current => ({
-      ...current, preflight, status: preflight.ready ? 'running' : 'needs_setup',
-      ...(preflight.ready ? { launchedAt: current.launchedAt || nowIso(), pausedReason: null, probe: { ...current.probe, enabled: true } } : {}),
-    }))
-    if (preflight.ready) {
-      try {
-        const forge = await createForge(this, mission)
-        await forge.prepare()
-      } catch (error) {
-        const detail = `准备受管仓库失败：${safeMessage(error)}`
-        mission = this.store.update('mission', id, current => ({ ...current, status: 'needs_setup', preflight: { ...preflight, ready: false, checks: preflight.checks.map(c => c.id === 'forge' ? { ...c, status: 'fail', detail } : c) } }))
-        return { mission, checks: mission.preflight.checks, ready: false }
-      }
-      mission = await this.inspectPreparedRepo(mission)
-      mission = this.store.get('mission', id)
-      this.event(id, 'mission/launched', { name: mission.name, autonomy: mission.autonomy, budgets: mission.budgets })
-      if (this.config.autoTick) this.schedule(50)
+    if (['running', 'resting'].includes(mission.status) && mission.launchedAt) {
+      return { mission, checks: mission.preflight?.checks || [], ready: true, alreadyRunning: true }
     }
-    return { mission, checks: mission.preflight.checks, ready: preflight.ready }
+    const preflight = await this.runPreflight(mission)
+    if (!preflight.ready) {
+      mission = this.store.update('mission', id, current => ({ ...current, preflight, status: 'needs_setup' }))
+      return { mission, checks: preflight.checks, ready: false }
+    }
+    try {
+      const forge = await createForge(this, mission)
+      await forge.prepare()
+    } catch (error) {
+      const detail = `准备受管仓库失败：${safeMessage(error)}`
+      mission = this.store.update('mission', id, current => ({ ...current, status: 'needs_setup', preflight: { ...preflight, ready: false, checks: preflight.checks.map(c => c.id === 'forge' ? { ...c, status: 'fail', detail } : c) } }))
+      return { mission, checks: mission.preflight.checks, ready: false }
+    }
+    mission = await this.inspectPreparedRepo(mission)
+    // Only publish the running state after the repository is prepared and inspected,
+    // so a scheduled tick can never race the launch and materialize stale seed tasks.
+    mission = this.store.update('mission', id, current => ({
+      ...current, preflight, status: 'running', launchedAt: current.launchedAt || nowIso(), pausedReason: null,
+      probe: { ...current.probe, enabled: true },
+    }))
+    this.event(id, 'mission/launched', { name: mission.name, autonomy: mission.autonomy, budgets: mission.budgets })
+    if (this.config.autoTick) this.schedule(50)
+    return { mission, checks: preflight.checks, ready: true }
   }
 
   /**
@@ -363,12 +440,17 @@ export class MissionTowerService {
     let nextVerification = mission.verification
     if (!mission.verificationExplicit && (!nextVerification.commands || nextVerification.commands.length === 0)) {
       let commands = []
-      try { await this.gitBroker.readFileAt(mission, sha, 'scripts/verify.mjs'); commands = ['node scripts/verify.mjs'] } catch { /* not present */ }
+      for (const candidate of ['scripts/verify.mjs', 'scripts/verify.js', 'verify.mjs', 'verify.js']) {
+        try { await this.gitBroker.readFileAt(mission, sha, candidate); commands = [`node ${candidate}`]; break } catch { /* not present */ }
+      }
       if (commands.length === 0) {
         try {
           const pkg = JSON.parse(await this.gitBroker.readFileAt(mission, sha, 'package.json'))
-          if (pkg?.scripts?.test) commands = ['npm test --silent']
-          else if (pkg?.scripts?.build) commands = ['npm run build --silent']
+          const manager = typeof pkg?.packageManager === 'string' && pkg.packageManager.trim()
+            ? pkg.packageManager.split('@')[0]
+            : rootEntries.includes('pnpm-lock.yaml') ? 'pnpm' : rootEntries.includes('yarn.lock') ? 'yarn' : 'npm'
+          if (pkg?.scripts?.test) commands = [`${manager} test --silent`]
+          else if (pkg?.scripts?.build) commands = [`${manager} run build --silent`]
         } catch { /* no package.json or no scripts */ }
       }
       if (commands.length) nextVerification = { ...nextVerification, commands }
@@ -378,23 +460,41 @@ export class MissionTowerService {
     const commands = nextVerification.commands || []
     const seeds = (mission.seedTasks || []).map(seed => {
       if (!seed.auto) return seed
+      const existingCriteria = Array.isArray(seed.acceptanceCriteria) ? seed.acceptanceCriteria : []
+      const reuseId = (textValue, verify) => existingCriteria.find(item => item?.text === textValue && JSON.stringify(item?.verify) === JSON.stringify(verify))?.id || newId('ac')
       const acceptance = []
-      for (const command of commands) acceptance.push({ id: newId('ac'), text: `验收命令通过：${command}`, verify: { type: 'command', command, timeoutMs: 60000 } })
-      if (acceptance.length === 0) {
-        if (experienceType === 'internal' || experienceType === 'none') acceptance.push({ id: newId('ac'), text: '产生有效的文件改动并通过现有项目验证', verify: { type: 'fileChanged', minFiles: 1 } })
-        else acceptance.push({ id: newId('ac'), text: `交付的体验面包含可访问入口 ${entryPath}`, verify: { type: 'fileExists', path: entryPath } })
+      for (const command of commands) {
+        const verify = { type: 'command', command, timeoutMs: 60000 }
+        acceptance.push({ id: reuseId(`验收命令通过：${command}`, verify), text: `验收命令通过：${command}`, verify })
       }
-      return { ...seed, title: `优化：${truncate(mission.intent, 60)}`, acceptanceCriteria: acceptance }
+      if (acceptance.length === 0) {
+        if (experienceType === 'internal' || experienceType === 'none') {
+          const verify = { type: 'fileChanged', minFiles: 1 }
+          acceptance.push({ id: reuseId('产生有效的文件改动并通过现有项目验证', verify), text: '产生有效的文件改动并通过现有项目验证', verify })
+        } else {
+          const verify = { type: 'fileExists', path: entryPath }
+          acceptance.push({ id: reuseId(`交付的体验面包含可访问入口 ${entryPath}`, verify), text: `交付的体验面包含可访问入口 ${entryPath}`, verify })
+        }
+      }
+      const title = mission.existingProject ? `优化：${truncate(mission.intent, 60)}` : seed.title
+      const description = seed.description
+      const next = { ...seed, title, acceptanceCriteria: acceptance }
+      return JSON.stringify(next) === JSON.stringify(seed) ? seed : next
     })
     const changed = JSON.stringify(nextExperience) !== JSON.stringify(mission.experience) || JSON.stringify(nextVerification) !== JSON.stringify(mission.verification) || JSON.stringify(seeds) !== JSON.stringify(mission.seedTasks)
     if (!changed) return mission
-    const updated = this.store.update('mission', mission.id, current => ({ ...current, experience: nextExperience, verification: nextVerification, seedTasks: seeds, charterHash: current.charterHash }))
+    const updated = this.store.update('mission', mission.id, current => ({
+      ...current, experience: nextExperience, verification: nextVerification, seedTasks: seeds,
+      derived: { experience: nextExperience, verification: nextVerification, seedTasks: seeds, inspectedAt: nowIso() },
+    }))
     this.event(mission.id, 'repo/inspected', { existingProject: true, experienceType, verificationCommands: commands })
     return updated
   }
 
   async createDemoMission() {
     await this.init()
+    if (!this.store) throw new TowerError('账本不可用', 'STORE_UNAVAILABLE')
+    if (!this.leader) throw new TowerError('当前实例不是 leader，不能写入控制面', 'NOT_LEADER')
     const repoDir = await prepareDemoRepo(this)
     const input = demoCharterInput(repoDir)
     return this.createMission(input, { launch: true })
@@ -405,14 +505,17 @@ export class MissionTowerService {
     if (!this.leader) throw new TowerError('当前实例不是 leader，不能执行急停', 'NOT_LEADER')
     if (!['pause', 'resume', 'stop'].includes(action)) throw new TowerError('不支持的操作', 'EMERGENCY_INVALID')
     const missions = this.store.list('mission').filter(m => !missionId || m.id === missionId)
+    if (missionId && missions.length === 0) throw new TowerError('Mission 不存在', 'MISSION_NOT_FOUND')
     for (const mission of missions) {
-      if (action === 'resume' && !['paused', 'resting', 'stopped'].includes(mission.status)) continue
-      if (action === 'resume' && mission.status === 'needs_setup') continue
+      if (action === 'pause' && !['running', 'resting'].includes(mission.status)) continue
+      if (action === 'resume' && !(mission.launchedAt && ['paused', 'resting', 'stopped'].includes(mission.status))) continue
+      if (action === 'stop' && mission.status === 'stopped') continue
       const status = action === 'pause' ? 'paused' : action === 'stop' ? 'stopped' : 'running'
+      const at = nowIso()
       this.store.update('mission', mission.id, current => ({
         ...current, status, pausedReason: action === 'pause' ? 'human' : action === 'resume' ? null : current.pausedReason,
-        humanInterventions: (current.humanInterventions || 0) + 1, lastHumanActionAt: nowIso(),
-        ...(action === 'resume' ? { launchedAt: current.launchedAt || nowIso() } : {}),
+        humanInterventions: (current.humanInterventions || 0) + 1, lastHumanActionAt: at,
+        ...(action === 'resume' ? { breakerState: 'closed', breakerReason: '', failureBreakerAckAt: at } : {}),
       }))
       this.event(mission.id, `emergency/${action}`, { action })
       if (action !== 'resume') this.abortMissionWork(mission.id, action === 'stop' ? '人工急停：停止全部' : '人工暂停自治')
@@ -450,7 +553,9 @@ export class MissionTowerService {
         this.store.metaSet('signals:lastPrune', Date.now())
       }
       const lastBackup = Number(this.store.metaGet('backup:lastAt', 0) || 0)
-      if (Date.now() - lastBackup > 24 * 3600000) {
+      const lastBackupAttempt = Number(this.store.metaGet('backup:lastAttemptAt', 0) || 0)
+      if (Date.now() - lastBackup > 24 * 3600000 && Date.now() - lastBackupAttempt > 3600000) {
+        this.store.metaSet('backup:lastAttemptAt', Date.now())
         try {
           await this.createBackup('auto')
           this.store.metaSet('backup:lastAt', Date.now())
@@ -461,12 +566,13 @@ export class MissionTowerService {
       if (external) {
         this.abortAllWork('外部急停已触发，中止在途工作')
       } else {
-        this.runtime.workerAvailable = this.workers.available().ok
-        this.runtime.workerDetail = this.workers.available().detail
+        const workerState = this.workers.available()
+        this.runtime.workerAvailable = workerState.ok
+        this.runtime.workerDetail = workerState.detail
         const missions = this.store.list('mission')
         for (let mission of missions) {
           if (mission.status === 'paused' && mission.pausedReason === 'budget' && !budgetStatus(mission, this.store).exceeded) {
-            mission = this.store.update('mission', mission.id, current => ({ ...current, status: 'running', pausedReason: null }))
+            mission = this.store.update('mission', mission.id, current => ({ ...current, status: 'running', pausedReason: null, breakerState: 'closed', breakerReason: '', failureBreakerAckAt: nowIso() }))
             this.event(mission.id, 'budget/resumed', {})
           }
           if (!['running', 'resting'].includes(mission.status)) continue
@@ -511,10 +617,12 @@ export class MissionTowerService {
     const threshold = Number(mission.stopConditions?.maxConsecutiveFailures) || 3
     const tasks = this.store.list('task', { missionId: mission.id })
       .slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+    const acknowledgedAt = Date.parse(mission.failureBreakerAckAt || 0) || 0
     let streak = 0
     for (const task of tasks) {
+      if (Date.parse(task.updatedAt || 0) <= acknowledgedAt) break
       if (['blocked', 'failed'].includes(task.state)) streak += 1
-      else if (task.state === 'closed') break
+      else break
     }
     if (streak >= threshold) {
       this.store.update('mission', mission.id, current => ({
@@ -557,7 +665,8 @@ export class MissionTowerService {
   updateRest(mission) {
     if (!mission || !['running', 'resting'].includes(mission.status)) return
     const tasks = this.store.list('task', { missionId: mission.id })
-    const busy = tasks.some(task => ['ready', ...ACTIVE_STATES, 'observing'].includes(task.state)) || this.active.size > 0
+    const taskIds = new Set(tasks.map(task => task.id))
+    const busy = tasks.some(task => ['ready', ...ACTIVE_STATES, 'observing'].includes(task.state)) || [...this.active.keys()].some(id => taskIds.has(id))
     const openFindings = this.store.list('finding', { missionId: mission.id }).some(finding => finding.status === 'open')
     const shouldRun = busy || openFindings
     if (shouldRun && mission.status === 'resting') {
@@ -578,26 +687,22 @@ export class MissionTowerService {
       if (this.store.list('release', { missionId: mission.id, status: 'observing' }).length > 0) continue
       const budget = budgetStatus(mission, this.store)
       if (budget.exceeded) continue
+      const estimatedTokens = Math.max(1, Number(this.config.worker.estimatedTokensPerAttempt) || 4000)
+      let reservedTokens = 0
       const tasks = this.store.list('task', { missionId: mission.id })
       let activeCount = tasks.filter(task => ACTIVE_STATES.includes(task.state)).length + [...this.active.keys()].filter(id => tasks.some(task => task.id === id && !ACTIVE_STATES.includes(task.state))).length
       const ready = tasks.filter(task => task.state === 'ready').sort((a, b) => (b.priority || 0) - (a.priority || 0) || String(a.createdAt).localeCompare(String(b.createdAt)))
       for (const task of ready) {
         if (activeCount >= (mission.budgets.maxParallel || 2)) break
         if (!riskAllowed(task.riskTier, mission.autonomy.currentAllowance.riskTier)) {
-          this.store.update('task', task.id, current => ({ ...current, state: 'parked', lastError: `风险等级 ${task.riskTier} 超出当前自治授权 ${mission.autonomy.currentAllowance.riskTier}` }))
-          const gapId = `gap_${task.id}`
-          if (!this.store.get('gap', gapId)) {
-            this.store.put('gap', gapId, {
-              id: gapId, missionId: mission.id, code: 'AUTONOMY_LIMIT', taskId: task.id,
-              title: '任务超出当前自治授权风险等级', description: `任务「${task.title}」需要 ${task.riskTier}，当前授权为 ${mission.autonomy.currentAllowance.riskTier}；系统将在授权上限内按预注册证据自动升档，或保持该任务停车。`,
-              blocking: false, createdAt: nowIso(),
-            })
-          }
-          this.event(mission.id, 'task/parked', { taskId: task.id, reason: '超出当前自治授权风险等级' })
+          this.parkTask(task, mission, `风险等级 ${task.riskTier} 超出当前自治授权 ${mission.autonomy.currentAllowance.riskTier}`)
           continue
         }
         if (this.active.has(task.id)) continue
+        // Reserve estimated model spend before dispatch; never start more parallel work than the remaining budget can cover.
+        if (budget.remainingTokens - reservedTokens < estimatedTokens) break
         activeCount += 1
+        reservedTokens += estimatedTokens
         this.beginAttempt(task.id)
       }
     }
@@ -627,10 +732,27 @@ export class MissionTowerService {
     for (let step = 0; step < 8; step += 1) {
       const task = this.store.get('task', taskId)
       if (!task) return
-      if (!this.isMissionActive(this.store.get('mission', task.missionId))) return
-      if (task.state === 'building') { await this.runBuild(task); continue }
-      if (task.state === 'verifying') { await this.runVerify(task); continue }
-      if (task.state === 'merge_queued') { await this.runMerge(task); continue }
+      const mission = this.store.get('mission', task.missionId)
+      if (!this.isMissionActive(mission)) return
+      if (!riskAllowed(task.riskTier, mission.autonomy?.currentAllowance?.riskTier)) {
+        this.parkTask(task, mission, `风险等级 ${task.riskTier} 超出当前自治授权 ${mission.autonomy?.currentAllowance?.riskTier || '未知'}`)
+        return
+      }
+      if (task.state === 'building') {
+        await this.runBuild(task)
+        if (this.store.get('task', taskId)?.state === 'building') return
+        continue
+      }
+      if (task.state === 'verifying') {
+        await this.runVerify(task)
+        if (this.store.get('task', taskId)?.state === 'verifying') return
+        continue
+      }
+      if (task.state === 'merge_queued') {
+        await this.runMerge(task)
+        if (this.store.get('task', taskId)?.state === 'merge_queued') return
+        continue
+      }
       if (task.state === 'releasing') { await this.runRelease(task); return }
       return
     }
@@ -644,7 +766,7 @@ export class MissionTowerService {
 
   /** Abort an in-flight worker attempt without consuming retry budget (pause/stop/kill-safe). */
   abortAttempt(task, mission, attemptId, message) {
-    if (attemptId) this.store.update('attempt', attemptId, att => ({ ...att, state: 'aborted', error: truncate(message, 800), finishedAt: nowIso() })).valueOf()
+    if (attemptId) { try { this.store.update('attempt', attemptId, att => ({ ...att, state: 'aborted', error: truncate(message, 800), finishedAt: nowIso() })) } catch { /* attempt may be gone */ } }
     try {
       this.store.update('task', task.id, current => ({
         ...current, state: 'ready', attemptCount: Math.max(0, (current.attemptCount || 1) - 1),
@@ -692,20 +814,21 @@ export class MissionTowerService {
         change = this.store.put('change', changeId, {
           id: changeId, missionId: mission.id, taskId: task.id, attemptId: attempt.id, taskTitle: task.title,
           provider: mission.repo.provider, branch: commit.branch, baseRef: mission.repo.defaultBranch || 'main', baseSha: commit.baseSha,
-          headSha: commit.headSha, files: commit.files, diffStat: commit.diffStat, numstat: commit.numstat, diffHash: commit.diffHash,
+          headSha: commit.headSha, files: commit.files, deletedFiles: commit.deletedFiles || [], diffStat: commit.diffStat, numstat: commit.numstat, diffHash: commit.diffHash,
           state: 'committed', prState: null, prNumber: null, prUrl: null, verification: null, evidence: null,
         })
         this.store.update('attempt', attempt.id, att => ({ ...att, state: 'accepted', finishedAt: nowIso() }))
         this.store.update('task', task.id, current => ({ ...current, state: 'verifying', changeId, lastError: null }))
         this.event(mission.id, 'change/created', { changeId, taskId: task.id, headSha: commit.headSha, files: commit.files })
       } catch (error) {
-        if (error?.code === 'POLICY_SCOPE_VIOLATION' || error?.code === 'POLICY_SYMLINK' || error?.code === 'POLICY_FILE_TOO_LARGE' || error?.code === 'POLICY_BINARY_FILE' || error?.code === 'POLICY_SECRET_LEAK') {
+        if (String(error?.code || '').startsWith('POLICY_')) {
           this.failAttempt(task, mission, attempt.id, 'rejected', safeMessage(error), 'blocked')
           return
         }
         throw error
       }
     } catch (error) {
+      if (error?.parkedSafe) return
       if (error?.pauseSafe || error?.code === 'MISSION_INACTIVE' || error?.code === 'ABORTED') {
         this.abortAttempt(task, mission, attempt.id, safeMessage(error))
         return
@@ -729,9 +852,12 @@ export class MissionTowerService {
       if (!evidence.passed) {
         const failed = evidence.gates.filter(gate => !gate.passed).map(gate => gate.label).join('；')
         this.store.update('change', change.id, current => ({ ...current, state: 'rejected' }))
+        if (task.currentAttemptId) {
+          try { this.store.update('attempt', task.currentAttemptId, att => ({ ...att, state: 'rejected', finishedAt: nowIso(), error: truncate(`独立验证未通过：${failed}`, 800) })) } catch { /* attempt may be gone */ }
+        }
         this.event(mission.id, 'task/verification_failed', { taskId: task.id, changeId: change.id, failed: truncate(failed, 400) })
         const retry = (task.attemptCount || 0) < (task.maxAttempts || 2)
-        this.store.update('task', task.id, current => ({ ...current, state: retry ? 'ready' : 'blocked', lastError: truncate(`独立验证未通过：${failed}`, 800), changeId: null }))
+        this.store.update('task', task.id, current => ({ ...current, state: retry ? 'ready' : 'blocked', lastError: truncate(`独立验证未通过：${failed}`, 800), changeId: null, currentAttemptId: null }))
         this.event(mission.id, retry ? 'task/retry' : 'task/blocked', { taskId: task.id, reason: 'verification_failed' })
         return
       }
@@ -746,17 +872,38 @@ export class MissionTowerService {
       this.event(mission.id, 'task/verified', { taskId: task.id, changeId: change.id, headSha: change.headSha, gates: evidence.gates.map(g => ({ id: g.id, passed: g.passed })) })
       this.event(mission.id, 'change/opened', { changeId: change.id, prUrl: pr.url, headSha: change.headSha })
     } catch (error) {
+      if (error?.parkedSafe) return
       if (error?.pauseSafe || error?.code === 'MISSION_INACTIVE') return
+      if (error?.code === 'REPORTER_CHECK_FAILED') {
+        const attempts = (Number(change.prReporterAttempts) || 0) + 1
+        this.store.update('change', change.id, current => ({ ...current, prReporterAttempts: attempts }))
+        if (attempts < 3) {
+          this.store.update('task', task.id, current => ({ ...current, state: 'verifying', lastError: truncate(`签发验证检查失败，将自动重试：${safeMessage(error)}`, 800) }))
+          this.event(mission.id, 'task/reporter_retry', { taskId: task.id, changeId: change.id, attempt: attempts, detail: truncate(safeMessage(error), 300) })
+          return
+        }
+      }
       this.store.update('task', task.id, current => ({ ...current, state: 'blocked', lastError: truncate(`验证/建单失败：${safeMessage(error)}`, 800) }))
       this.event(mission.id, 'task/blocked', { taskId: task.id, reason: 'verify_or_open_failed', detail: truncate(safeMessage(error), 400) })
     }
   }
 
   finalizeMerged(mission, task, change, sha) {
-    if (change.state === 'merged') return
-    this.store.update('change', change.id, current => ({ ...current, state: 'merged', prState: 'merged', mergedAt: nowIso(), mergedSha: sha }))
-    this.store.update('task', task.id, current => ({ ...current, state: 'releasing', lastError: null }))
-    this.event(mission.id, 'change/merged', { changeId: change.id, taskId: task.id, mergedSha: sha, headSha: change.headSha, reconciled: true })
+    let emitEvent = false
+    this.store.tx(() => {
+      const currentChange = this.store.get('change', change.id)
+      if (!currentChange) throw new TowerError('变更记录缺失', 'CHANGE_NOT_FOUND')
+      const currentTask = this.store.get('task', task.id)
+      if (!currentTask) throw new TowerError('任务记录缺失', 'TASK_NOT_FOUND')
+      if (!currentChange.mergeFinalizedAt) {
+        this.store.update('change', change.id, current => ({ ...current, state: 'merged', prState: 'merged', mergedAt: current.mergedAt || nowIso(), mergedSha: sha, mergeFinalizedAt: nowIso() }))
+        emitEvent = true
+      } else if (currentChange.mergedSha !== sha) {
+        this.store.update('change', change.id, current => ({ ...current, mergedSha: sha }))
+      }
+      if (currentTask.state !== 'releasing') this.store.update('task', task.id, current => ({ ...current, state: 'releasing', lastError: null }))
+    })
+    if (emitEvent) this.event(mission.id, 'change/merged', { changeId: change.id, taskId: task.id, mergedSha: sha, headSha: change.headSha, reconciled: true })
   }
 
   async runMerge(task) {
@@ -769,12 +916,19 @@ export class MissionTowerService {
     try {
       this.ensureActive(task, '执行合并')
       const forge = await createForge(this, mission)
-      // Reconcile before any write: a previous attempt or merge command may have
-      // succeeded even though this Host crashed or never saw its response.
+      // Reconcile before any write; never send a merge when the PR state cannot be confirmed.
       try {
         const existing = await forge.getPullRequest(change)
-        if (existing?.merged) { this.finalizeMerged(mission, task, change, existing.mergeCommitSha || existing.sha || change.headSha); return }
-      } catch { /* proceed to merge; a real readback follows on error */ }
+        if (existing?.merged) {
+          if (existing.headSha !== change.headSha || existing.baseRef !== change.baseRef) throw new TowerError('PR 的 head/base 已偏离已验证变更', 'MERGE_STALE')
+          this.finalizeMerged(mission, task, change, existing.mergeCommitSha || existing.sha || change.headSha)
+          this.event(mission.id, 'outbox/confirmed', { kind: 'merge', key: `merge:${change.id}:${change.headSha}`, resultSha: existing.mergeCommitSha || change.headSha, reconciled: true })
+          return
+        }
+      } catch (error) {
+        if (error?.code === 'MERGE_STALE') throw error
+        if (change.prNumber || mission.repo.provider === 'github') throw new TowerError(`无法确认 PR 状态，暂缓合并：${safeMessage(error)}`, 'MERGE_UNKNOWN')
+      }
       this.ensureActive(task, '执行合并')
       this.event(mission.id, 'outbox/intent', { kind: 'merge', key: `merge:${change.id}:${change.headSha}`, expectedHeadSha: change.headSha })
       const result = await forge.mergeChangeRequest(change, { expectedHeadSha: change.headSha })
@@ -782,15 +936,29 @@ export class MissionTowerService {
       this.finalizeMerged(mission, task, change, result.sha)
       this.event(mission.id, 'outbox/confirmed', { kind: 'merge', key: `merge:${change.id}:${change.headSha}`, resultSha: result.sha })
     } catch (error) {
+      if (error?.parkedSafe) return
       if (error?.pauseSafe || error?.code === 'MISSION_INACTIVE') return
       const message = safeMessage(error, 600)
       const code = error?.code || 'MERGE_FAILED'
+      if (code === 'MERGE_BEHIND') {
+        const retry = (task.attemptCount || 0) < (task.maxAttempts || 2)
+        this.store.update('change', change.id, current => ({ ...current, state: 'superseded', mergeNote: '目标分支已前进，自动重试' }))
+        this.store.update('task', task.id, current => ({ ...current, state: retry ? 'ready' : 'blocked', changeId: null, currentAttemptId: null, lastError: retry ? '目标分支已前进，将基于最新基线自动重试' : '目标分支反复前进，达到尝试上限' }))
+        this.event(mission.id, retry ? 'task/retry' : 'task/blocked', { taskId: task.id, reason: 'merge_behind' })
+        return
+      }
       let reconciled = null
+      let readbackFailed = false
       try {
         const forge = await createForge(this, mission)
         reconciled = await forge.getPullRequest(change)
-      } catch { /* unknown remains unknown */ }
+      } catch { readbackFailed = true }
       if (reconciled?.merged) {
+        if (reconciled.headSha !== change.headSha || reconciled.baseRef !== change.baseRef) {
+          this.store.update('task', task.id, current => ({ ...current, state: 'blocked', lastError: '合并对账发现 PR 的 head/base 与已验证变更不一致（MERGE_STALE）' }))
+          this.event(mission.id, 'merge/failed', { taskId: task.id, changeId: change.id, code: 'MERGE_STALE', detail: 'PR head/base 偏离已验证变更' })
+          return
+        }
         this.finalizeMerged(mission, task, change, reconciled.mergeCommitSha || reconciled.sha || change.headSha)
         this.event(mission.id, 'outbox/confirmed', { kind: 'merge', key: `merge:${change.id}:${change.headSha}`, resultSha: reconciled.mergeCommitSha || change.headSha, reconciled: true })
         return
@@ -798,7 +966,7 @@ export class MissionTowerService {
       const attempts = (change.mergeAttempts || 0) + 1
       this.store.update('change', change.id, current => ({ ...current, mergeAttempts: attempts }))
       this.event(mission.id, 'outbox/failed', { kind: 'merge', key: `merge:${change.id}:${change.headSha}`, code, detail: truncate(message, 400) })
-      if (['MERGE_UNKNOWN', 'MERGE_UNCONFIRMED'].includes(code) && attempts < 3) {
+      if ((['MERGE_UNKNOWN', 'MERGE_UNCONFIRMED'].includes(code) || readbackFailed) && attempts < 3) {
         this.store.update('task', task.id, current => ({ ...current, state: 'merge_queued', lastError: truncate(`合并结果未知，等待下一次对账：${message}`, 800) }))
         this.event(mission.id, 'merge/unknown', { taskId: task.id, changeId: change.id, code, attempt: attempts, detail: truncate(message, 300) })
         return
@@ -814,23 +982,22 @@ export class MissionTowerService {
     const mission = this.store.get('mission', task.missionId)
     const change = this.store.get('change', task.changeId)
     if (!mission || !change) return
-    if (mission.experience?.type === 'internal' || mission.experience?.type === 'none') {
-      this.ensureActive(task, '完成内部项目交付')
-      const updated = this.store.update('task', task.id, current => ({ ...current, state: 'closed', outcome: 'delivered_internal', closedAt: nowIso() }))
-      this.event(mission.id, 'task/closed', { taskId: task.id, outcome: 'delivered_internal', internal: true })
-      return updated
-    }
-    if (task.riskTier === 'R0') {
+    if (mission.experience?.type === 'internal' || mission.experience?.type === 'none' || task.riskTier === 'R0') {
       this.ensureActive(task, '关闭内部交付任务')
-      const updated = this.store.update('task', task.id, current => ({ ...current, state: 'closed', outcome: 'delivered_internal', closedAt: nowIso() }))
-      this.event(mission.id, 'task/closed', { taskId: task.id, outcome: 'delivered_internal' })
-      return updated
+      return this.strategy.onTaskClosed(mission, this.store.get('task', task.id), 'delivered_internal')
     }
     this.ensureActive(task, '部署体验制品')
     const releaseLock = `release:${mission.id}`
     if (!this.store.acquireLease(releaseLock, this.instanceId, 120000, mission.id)) return
     try {
       this.ensureActive(task, '部署体验制品')
+      // Crash reconciliation: a previous deploy may have created the release/pointer before the task state was recorded.
+      const existing = this.store.list('release', { missionId: mission.id }).find(rel => rel.taskId === task.id || rel.changeId === change.id)
+      if (existing) {
+        this.store.update('change', change.id, current => current.state === 'released' && current.releaseId === existing.id ? current : ({ ...current, state: 'released', releaseId: existing.id }))
+        this.store.update('task', task.id, current => current.state === 'observing' && current.releaseId === existing.id ? current : ({ ...current, state: 'observing', releaseId: existing.id }))
+        return
+      }
       if (this.store.list('release', { missionId: mission.id, status: 'observing' }).length > 0) return
       this.event(mission.id, 'outbox/intent', { kind: 'release:deploy', key: `release:${task.id}:${change.headSha}`, headSha: change.headSha })
       const release = await this.releases.deploy(mission, task, change)
@@ -839,6 +1006,7 @@ export class MissionTowerService {
       this.event(mission.id, 'task/observing', { taskId: task.id, releaseId: release.id })
       this.event(mission.id, 'outbox/confirmed', { kind: 'release:deploy', key: `release:${task.id}:${change.headSha}`, releaseId: release.id })
     } catch (error) {
+      if (error?.parkedSafe) return
       if (error?.pauseSafe || error?.code === 'MISSION_INACTIVE') return
       this.store.update('task', task.id, current => ({ ...current, state: 'blocked', lastError: truncate(`发布失败：${safeMessage(error)}`, 800) }))
       this.event(mission.id, 'release/failed', { taskId: task.id, changeId: change.id, detail: truncate(safeMessage(error), 400) })
@@ -853,20 +1021,37 @@ export class MissionTowerService {
       if (Date.parse(release.observationUntil) > Date.now()) continue
       const evaluation = this.analytics.evaluateRelease(mission, release)
       const task = this.store.get('task', release.taskId)
-      if (evaluation.violated && this.config.release.rollbackOnGuardrail) {
+      if (evaluation.violated) {
         const reason = evaluation.violations.map(v => `${v.label}=${v.value} 超过限制 ${v.limit}`).join('；')
-        this.releases.rollback(mission, release, reason)
-        this.store.update('release', release.id, rel => ({ ...rel, metrics: evaluation.metrics, sampleCount: evaluation.sampleCount, violations: evaluation.violations }))
+        let restoredReleaseId = null
+        if (this.config.release.rollbackOnGuardrail) {
+          this.releases.rollback(mission, release, reason)
+          restoredReleaseId = this.releases.readPointer(mission).releaseId || null
+          this.store.update('release', release.id, rel => ({ ...rel, metrics: evaluation.metrics, sampleCount: evaluation.sampleCount, violations: evaluation.violations }))
+        } else {
+          const pointer = this.releases.readPointer(mission)
+          if (pointer.releaseId === release.id) restoredReleaseId = release.previousReleaseId || null
+          this.store.update('release', release.id, rel => ({
+            ...rel, status: 'failed', verdict: 'failed', endedAt: nowIso(), metrics: evaluation.metrics, sampleCount: evaluation.sampleCount, violations: evaluation.violations,
+          }))
+        }
         if (task) this.strategy.onTaskClosed(mission, this.store.get('task', task.id), 'rolled_back')
         this.downgradeAllowance(mission, reason)
-        this.store.addEvent(mission.id, 'release/observed', { releaseId: release.id, taskId: release.taskId, verdict: 'rolled_back', metrics: evaluation.metrics, violations: evaluation.violations })
+        this.store.addEvent(mission.id, 'release/observed', { releaseId: release.id, taskId: release.taskId, verdict: this.config.release.rollbackOnGuardrail ? 'rolled_back' : 'failed', metrics: evaluation.metrics, violations: evaluation.violations, restoredReleaseId })
+        continue
+      }
+      const minSamples = Number(this.config.release.minSampleSignals) || 0
+      if (evaluation.sampleCount < minSamples) {
+        this.releases.promote(mission, release, 'inconclusive')
+        this.store.update('release', release.id, rel => ({ ...rel, metrics: evaluation.metrics, sampleCount: evaluation.sampleCount, verdict: 'inconclusive' }))
+        this.store.addEvent(mission.id, 'release/observed', { releaseId: release.id, taskId: release.taskId, verdict: 'inconclusive', metrics: evaluation.metrics, reason: `样本不足（${evaluation.sampleCount}/${minSamples}）` })
+        if (task) this.strategy.onTaskClosed(mission, this.store.get('task', task.id), 'inconclusive')
         continue
       }
       this.releases.promote(mission, release, 'adopted')
       this.store.update('release', release.id, rel => ({ ...rel, metrics: evaluation.metrics, sampleCount: evaluation.sampleCount }))
       this.store.addEvent(mission.id, 'release/observed', { releaseId: release.id, taskId: release.taskId, verdict: 'adopted', metrics: evaluation.metrics })
       if (task) this.strategy.onTaskClosed(mission, this.store.get('task', task.id), 'adopted')
-      this.store.addEvent(mission.id, 'task/closed', { taskId: release.taskId, outcome: 'adopted' })
       this.maybeRamp(mission)
     }
   }
@@ -875,7 +1060,7 @@ export class MissionTowerService {
     if (!mission.autonomy?.autoRamp) return
     const current = mission.autonomy.currentAllowance || { riskTier: mission.autonomy.initialRiskTier || 'R1', exposurePercent: 100, rampSuccesses: 0 }
     const maxTier = mission.autonomy.maxRiskTier || 'R1'
-    const next = { ...current, rampSuccesses: (current.rampSuccesses || 0) + 1 }
+    const next = { ...current, exposurePercent: Math.min(current.exposurePercent ?? 100, mission.autonomy.maxExposurePercent || 100), rampSuccesses: (current.rampSuccesses || 0) + 1 }
     const needed = mission.autonomy.rampSuccessesNeeded || 2
     if (next.rampSuccesses >= needed) {
       if (RISK_ORDER[next.riskTier] < RISK_ORDER[maxTier]) {
@@ -902,7 +1087,8 @@ export class MissionTowerService {
   downgradeAllowance(mission, reason) {
     const current = mission.autonomy.currentAllowance || { riskTier: mission.autonomy.initialRiskTier || 'R1', exposurePercent: 100, rampSuccesses: 0 }
     const nextTier = current.riskTier === 'R2' ? 'R1' : current.riskTier === 'R1' ? 'R0' : 'R0'
-    const next = { ...current, riskTier: nextTier, exposurePercent: Math.max(25, Math.round((current.exposurePercent || 100) / 2)), rampSuccesses: 0 }
+    const maxExposure = mission.autonomy?.maxExposurePercent || 100
+    const next = { ...current, riskTier: nextTier, exposurePercent: Math.max(1, Math.min(maxExposure, Math.max(25, Math.round((current.exposurePercent || 100) / 2)))), rampSuccesses: 0 }
     this.store.update('mission', mission.id, record => ({ ...record, autonomy: { ...record.autonomy, currentAllowance: next } }))
     this.event(mission.id, 'autonomy/downgraded', { riskTier: nextTier, exposurePercent: next.exposurePercent, reason: truncate(reason, 400) })
   }
@@ -962,7 +1148,7 @@ export class MissionTowerService {
         running: !this.runtime.stopped, leader: this.leader, tickCount: this.runtime.tickCount,
         lastTickAt: this.runtime.lastTickAt, lastError: this.runtime.lastError, externalStop: this.runtime.externalStop,
         workerAvailable: worker.ok, workerDetail: worker.detail, activeTasks: this.active.size,
-        experienceBaseUrl: baseUrl, experienceError: !this.experience && this.runtime.lastError ? this.runtime.lastError : null,
+        experienceBaseUrl: baseUrl, experienceError: this.runtime.experienceError || (!this.experience ? '体验探针服务未启动' : null),
       },
       missions: missions.map(m => this.withMetrics(m)),
       workspaces: this.listWorkspaces(),
@@ -988,7 +1174,8 @@ export class MissionTowerService {
     const stats = this.strategy?.stats ? this.strategy.stats(mission) : {}
     const now = Date.now()
     const horizonStart = mission.lastHumanActionAt || mission.launchedAt
-    const autonomyHorizonDays = mission.launchedAt && !mission.humanInterventions ? Math.max(0, (now - Date.parse(horizonStart || mission.launchedAt)) / 86400000) : 0
+    const horizonMs = Date.parse(horizonStart || '')
+    const autonomyHorizonDays = mission.launchedAt && Number.isFinite(horizonMs) ? Math.max(0, (now - horizonMs) / 86400000) : 0
     return {
       ...mission,
       metrics: {

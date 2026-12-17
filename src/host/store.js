@@ -119,6 +119,7 @@ export class LedgerStore {
     if (filter.missionId) { sql += ' AND mission_id = ?'; args.push(filter.missionId) }
     if (filter.status) {
       if (Array.isArray(filter.status)) {
+        if (filter.status.length === 0) return []
         sql += ` AND status IN (${filter.status.map(() => '?').join(',')})`; args.push(...filter.status)
       } else { sql += ' AND status = ?'; args.push(filter.status) }
     }
@@ -143,22 +144,24 @@ export class LedgerStore {
   }
 
   addSignal(missionId, signal) {
+    const numericValue = signal.value !== null && signal.value !== undefined && signal.value !== '' && Number.isFinite(Number(signal.value)) ? Number(signal.value) : null
     const result = this.db.prepare(`
       INSERT INTO signals (mission_id, release_id, type, name, value, session_id, route, data, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(missionId, signal.releaseId || null, signal.type || 'event', signal.name || null,
-      Number.isFinite(Number(signal.value)) ? Number(signal.value) : null, signal.sessionId || null,
+      numericValue, signal.sessionId || null,
       signal.route || null, JSON.stringify(signal.data || {}), signal.createdAt || nowIso())
     return Number(result.lastInsertRowid)
   }
 
   listSignals(missionId, opts = {}) {
-    const limit = Math.min(2000, Math.max(1, Number(opts.limit) || 200))
+    const limit = Math.min(50000, Math.max(1, Number(opts.limit) || 200))
     let sql = 'SELECT id, mission_id, release_id, type, name, value, session_id, route, data, created_at FROM signals WHERE mission_id = ?'
     const args = [missionId]
     if (opts.type) { sql += ' AND type = ?'; args.push(opts.type) }
     if (opts.name) { sql += ' AND name = ?'; args.push(opts.name) }
-    if (opts.afterId) { sql += ' AND id > ?'; args.push(Number(opts.afterId)) }
+    if (opts.releaseId) { sql += ' AND release_id = ?'; args.push(opts.releaseId) }
+    if (opts.afterId !== undefined && opts.afterId !== null && Number.isFinite(Number(opts.afterId))) { sql += ' AND id > ?'; args.push(Number(opts.afterId)) }
     sql += ' ORDER BY id DESC LIMIT ?'; args.push(limit)
     const rows = this.db.prepare(sql).all(...args).reverse()
     return rows.map(row => ({
@@ -178,8 +181,10 @@ export class LedgerStore {
   }
 
   addLedger(missionId, entry) {
+    const amount = Number(entry.amount)
+    if (!Number.isFinite(amount) || amount <= 0) throw new TowerError('账本用量必须为正数', 'LEDGER_AMOUNT_INVALID')
     const result = this.db.prepare('INSERT INTO ledger (mission_id, unit, amount, ref, data, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(missionId || null, entry.unit, Number(entry.amount) || 0, entry.ref || null, JSON.stringify(entry.data || {}), nowIso())
+      .run(missionId || null, entry.unit, amount, entry.ref || null, JSON.stringify(entry.data || {}), nowIso())
     return Number(result.lastInsertRowid)
   }
 
@@ -194,7 +199,9 @@ export class LedgerStore {
     return this.tx(() => {
       const now = nowIso()
       const row = this.db.prepare('SELECT owner, expires_at FROM leases WHERE name = ?').get(name)
-      if (row && row.owner !== owner && row.expires_at > now) return false
+      // An unexpired lease is never re-entrant, even for the same owner: concurrent
+      // tasks share the Host instanceId and must not steal each other's merge/release locks.
+      if (row && row.expires_at > now) return false
       const expiresAt = nowIso(Date.now() + Math.max(1000, Number(ttlMs) || 10000))
       this.db.prepare(`INSERT INTO leases (name, owner, mission_id, expires_at) VALUES (?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, mission_id = excluded.mission_id, expires_at = excluded.expires_at`)

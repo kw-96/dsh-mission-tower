@@ -24,6 +24,29 @@ function killProcessTree(child) {
   } catch { /* best effort */ }
 }
 
+function limitedAppend(current, chunk, max = 12000) {
+  if (current.length >= max) return current
+  return (current + String(chunk)).slice(0, max)
+}
+
+function safeWorktreeFile(worktree, relativePath) {
+  const clean = String(relativePath || '').replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!clean || clean.startsWith('/') || /^[A-Za-z]:\//.test(clean) || clean.split('/').includes('..') || clean.includes('\0')) return null
+  let root
+  try { root = fs.realpathSync(worktree) } catch { return null }
+  let cursor = root
+  for (const segment of clean.split('/')) {
+    if (!segment || segment === '.') continue
+    cursor = path.join(cursor, segment)
+    try { if (fs.lstatSync(cursor).isSymbolicLink()) return null } catch { return null }
+  }
+  try {
+    const real = fs.realpathSync(cursor)
+    if (!real.startsWith(root + path.sep) || !fs.statSync(real).isFile()) return null
+    return real
+  } catch { return null }
+}
+
 /** Run one acceptance command in the verification checkout with a bounded deadline. */
 export function runShellCommand(command, { cwd, timeoutMs = 60000, env } = {}) {
   return new Promise(resolve => {
@@ -41,11 +64,12 @@ export function runShellCommand(command, { cwd, timeoutMs = 60000, env } = {}) {
       clearTimeout(timer)
       resolve({ passed: exitCode === 0 && !timedOut, exitCode, timedOut, stdout: truncate(stdout, 3000), stderr: truncate(stderr, 3000), durationMs: Date.now() - started })
     }
-    const timer = setTimeout(() => { killProcessTree(child); finish(-1, true) }, Math.max(1000, Number(timeoutMs) || 60000))
-    child.stdout.on('data', chunk => { stdout = truncate(stdout + chunk.toString(), 12000) })
-    child.stderr.on('data', chunk => { stderr = truncate(stderr + chunk.toString(), 12000) })
+    const boundedTimeout = Math.min(2147483647, Math.max(1000, Number(timeoutMs) || 60000))
+    const timer = setTimeout(() => { killProcessTree(child); finish(-1, true) }, boundedTimeout)
+    child.stdout.on('data', chunk => { stdout = limitedAppend(stdout, chunk.toString()) })
+    child.stderr.on('data', chunk => { stderr = limitedAppend(stderr, chunk.toString()) })
     child.on('error', error => { stderr += `\n${error.message}`; finish(-1) })
-    child.on('close', code => finish(code ?? -1))
+    child.on('close', code => { killProcessTree(child); finish(code ?? -1) })
   })
 }
 
@@ -62,10 +86,10 @@ export class Verifier {
     try {
       await this.git.prepareNodeDependencies(mission, worktree)
       const criteria = Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria : []
-      let executable = 0
+      let hasExecutableGate = false
       for (const [index, criterion] of criteria.entries()) {
         const gate = await this.runCriterion(worktree, change, criterion, index)
-        if (criterion.verify) executable += 1
+        if (criterion.verify) hasExecutableGate = true
         gates.push(gate)
       }
       for (const command of mission.verification?.commands || []) {
@@ -73,8 +97,10 @@ export class Verifier {
         const result = await runShellCommand(command, { cwd: worktree, timeoutMs: 60000 })
         gates.push({ id: `project-${gates.length}`, label: `项目验证：${command}`, passed: result.passed, detail: `${result.stdout}${result.stderr ? '\n' + result.stderr : ''}`.trim(), exitCode: result.exitCode, durationMs: result.durationMs })
       }
-      if (executable === 0 && gates.every(gate => !gate.passed)) {
-        gates.push({ id: 'file-changed', label: '产生可交付文件改动', passed: change.files?.length > 0, detail: (change.files || []).join(', ') })
+      if (!hasExecutableGate) {
+        const deleted = new Set(change.deletedFiles || [])
+        const effectiveFiles = (change.files || []).filter(file => !deleted.has(file))
+        gates.push({ id: 'file-changed', label: '产生可交付文件改动', passed: effectiveFiles.length > 0, detail: effectiveFiles.join(', ') || '没有任何非删除改动' })
       }
       if (this.service.config.verifier.agentEnabled) {
         gates.push(await this.runAgentReview(mission, task, change, worktree))
@@ -95,19 +121,23 @@ export class Verifier {
       return { ...base, passed: result.passed, detail: `${result.stdout}${result.stderr ? '\n' + result.stderr : ''}`.trim(), exitCode: result.exitCode, durationMs: result.durationMs }
     }
     if (verify.type === 'fileExists') {
-      const target = path.join(worktree, String(verify.path || '').replace(/^\/+/, ''))
-      const ok = fs.existsSync(target) && fs.statSync(target).isFile()
+      const target = safeWorktreeFile(worktree, verify.path)
+      const ok = !!target
       return { ...base, passed: ok, detail: ok ? `文件存在：${verify.path}` : `文件缺失：${verify.path}` }
     }
     if (verify.type === 'fileContains') {
-      const target = path.join(worktree, String(verify.path || '').replace(/^\/+/, ''))
-      const ok = fs.existsSync(target) && fs.statSync(target).isFile() && fs.readFileSync(target, 'utf8').includes(String(verify.text || ''))
+      const target = safeWorktreeFile(worktree, verify.path)
+      const ok = !!target && fs.readFileSync(target, 'utf8').includes(String(verify.text || ''))
       return { ...base, passed: ok, detail: ok ? `文件包含预期内容：${verify.path}` : `文件不满足：${verify.path}` }
     }
     if (verify.type === 'fileChanged') {
       const files = change.files || []
-      const matched = verify.pathPattern ? files.filter(file => matchGlob(verify.pathPattern, file)) : files
-      const ok = matched.length >= (Number(verify.minFiles) || 1)
+      const deleted = new Set(change.deletedFiles || [])
+      const effective = verify.allowDeletes === true ? files : files.filter(file => !deleted.has(file))
+      const matched = verify.pathPattern ? effective.filter(file => matchGlob(verify.pathPattern, file)) : effective
+      const rawMin = Number(verify.minFiles)
+      const minFiles = Number.isFinite(rawMin) ? Math.min(1000, Math.max(1, Math.floor(rawMin))) : 1
+      const ok = matched.length >= minFiles
       return { ...base, passed: ok, detail: ok ? `已改动：${matched.join(', ')}` : `改动不足：需要 ${verify.pathPattern || '至少一个文件'}` }
     }
     return { ...base, passed: false, detail: `不支持的验收断言类型：${verify.type}` }

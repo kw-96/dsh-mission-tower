@@ -29,7 +29,8 @@ export function sha256(value) {
 /** Deterministic JSON with recursively sorted object keys. */
 export function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']'
+  if (typeof value.toJSON === 'function') return canonicalJson(value.toJSON())
+  if (Array.isArray(value)) return '[' + value.map(item => canonicalJson(item === undefined ? null : item)).join(',') + ']'
   const keys = Object.keys(value).filter(key => value[key] !== undefined).sort()
   return '{' + keys.map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}'
 }
@@ -49,7 +50,7 @@ export function sleep(ms) {
 
 export function safeMessage(error, max = 500) {
   const value = error && typeof error.message === 'string' ? error.message : String(error ?? '未知错误')
-  return truncate(value, max)
+  return truncate(scrubSecrets(value), max)
 }
 
 export function toNumber(value, fallback = 0) {
@@ -70,13 +71,18 @@ export function isPlainObject(value) {
 }
 
 /** Redact secret-like fields before a value reaches logs, events or the UI. */
+const SECRET_TEXT = /(?:gh[opsur]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{12,}|prb_[a-f0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)/gi
+export function scrubSecrets(value) {
+  return String(value ?? '').replace(SECRET_TEXT, '[redacted]').replace(/([?&](?:token|access_token|api_key|key)=)[^&\s#]+/gi, '$1[redacted]')
+}
+
 export function redact(value, depth = 0) {
   if (depth > 8) return '[depth-limit]'
   if (Array.isArray(value)) return value.map(item => redact(item, depth + 1))
-  if (!isPlainObject(value)) return typeof value === 'string' && /(?:gh[opsur]_|github_pat_|sk-[A-Za-z0-9])/.test(value) ? '[redacted]' : value
+  if (!isPlainObject(value)) return typeof value === 'string' ? scrubSecrets(value) : value
   const out = {}
   for (const [key, item] of Object.entries(value)) {
-    if (/^(?:token|password|passwd|secret|apiKey|api_key|authorization|cookie|privateKey|private_key)$/i.test(key)) out[key] = '[redacted]'
+    if (/(?:token|password|passwd|secret|api[_-]?key|authorization|cookie|private[_-]?key|credential)/i.test(key)) out[key] = '[redacted]'
     else out[key] = redact(item, depth + 1)
   }
   return out

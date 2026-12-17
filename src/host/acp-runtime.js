@@ -4,6 +4,9 @@ import { TowerError, estimateTokens, isPlainObject, redact, safeMessage, truncat
 const RPC = '2.0'
 const PROTOCOL_VERSION = 1
 const [END_GRACE_MS, TERM_GRACE_MS, KILL_GRACE_MS, CLOSE_TIMEOUT_MAX_MS, MAX_LOGS] = [150, 300, 1000, 1000, 500]
+const MAX_LINE_CHARS = 1_000_000
+const MAX_TEXT_CHARS = 2_000_000
+const MAX_MESSAGES = 20_000
 const clean = (value, max = 300) => truncate(redact(String(value ?? '').replace(/\s+/g, ' ').trim()), max)
 const abortError = () => new TowerError('ACP 执行已取消', 'ABORTED')
 
@@ -32,14 +35,17 @@ function extractModel(init, session) {
   const value = option?.currentValue ?? option?.value
   return typeof value === 'string' && value.trim() ? value : undefined
 }
-function readLines(stream, onLine) {
+function readLines(stream, onLine, onOverflow = () => {}) {
   if (!stream) return
   let buffer = ''
+  let stopped = false
   stream.setEncoding('utf8')
   stream.on('data', chunk => {
+    if (stopped) return
     const lines = (buffer + chunk).split('\n')
     buffer = lines.pop()
-    for (const line of lines) onLine(line.replace(/\r$/, ''))
+    if (buffer.length > MAX_LINE_CHARS) { stopped = true; buffer = ''; onOverflow(); return }
+    for (const line of lines) { if (stopped) return; onLine(line.replace(/\r$/, '')) }
   })
   stream.on('end', () => { if (buffer) onLine(buffer.replace(/\r$/, '')); buffer = '' })
 }
@@ -74,11 +80,11 @@ export async function runAcpAttempt(options = {}) {
   if (invalid.length) throw new TowerError(`ACP 启动参数缺失或无效：${invalid.join('、')}`, 'ACP_START_FAILED', { invalid })
   if (!Array.isArray(extraArgs) || extraArgs.some(arg => typeof arg !== 'string')) throw new TowerError('ACP 参数 extraArgs 必须是字符串数组', 'ACP_START_FAILED')
   if (!isPlainObject(env) || typeof patchFile !== 'string' || typeof onLog !== 'function') throw new TowerError('ACP 启动参数类型无效', 'ACP_START_FAILED')
-  if (![timeoutMs, startupTimeoutMs].every(ms => Number.isFinite(ms) && ms > 0)) throw new TowerError('ACP 超时参数必须是正数', 'ACP_START_FAILED')
+  if (![timeoutMs, startupTimeoutMs].every(ms => Number.isFinite(ms) && ms > 0) || timeoutMs > 2147483647 || startupTimeoutMs > 2147483647) throw new TowerError('ACP 超时参数必须是正数且不超过 2147483647 毫秒', 'ACP_START_FAILED')
   if (signal?.aborted) throw abortError()
 
   const logs = [], chunks = [], pending = new Map()
-  let child, reportedTokens = null, failure = null, sessionId = ''
+  let child, reportedTokens = null, failure = null, sessionId = '', textChars = 0, messageCount = 0
   let aborted = false, exited = false, cancelSent = false, exitInfo = null, nextId = 1, resolveDone
   const done = new Promise(resolve => { resolveDone = resolve })
   const emit = line => {
@@ -114,6 +120,8 @@ export async function runAcpAttempt(options = {}) {
     send({ jsonrpc: RPC, method: 'session/cancel', params: { sessionId } })
   }
   function processMessage(message) {
+    messageCount += 1
+    if (messageCount > MAX_MESSAGES) { fail(new TowerError('ACP 消息数量超过上限', 'ACP_OUTPUT_LIMIT')); return }
     if (Object.hasOwn(message, 'method') && typeof message.method !== 'string') {
       fail(new TowerError('ACP 收到无效的 JSON-RPC method', 'ACP_PROTOCOL')); return
     }
@@ -122,7 +130,11 @@ export async function runAcpAttempt(options = {}) {
         const params = isPlainObject(message.params) ? message.params : {}
         const update = isPlainObject(params.update) ? params.update : {}
         const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
-        if (kind === 'agent_message_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') chunks.push(update.content.text)
+        if (kind === 'agent_message_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
+          textChars += update.content.text.length
+          if (textChars > MAX_TEXT_CHARS) { fail(new TowerError('ACP 文本输出超过上限', 'ACP_OUTPUT_LIMIT')); return }
+          chunks.push(update.content.text)
+        }
         const tokens = extractTokens(update) ?? extractTokens(params)
         if (tokens !== null) reportedTokens = tokens
         if (kind === 'tool_call' || kind === 'tool_call_update') emit(`[tool_call] ${clean(update.kind || update.toolName || 'tool', 60)}: ${clean(update.status || 'update', 30)}`)
@@ -192,6 +204,14 @@ export async function runAcpAttempt(options = {}) {
     }
     try { child.kill(signalName) } catch {}
   }
+  function killResidualTree() {
+    if (!child?.pid) return
+    if (process.platform === 'win32') {
+      try { spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }) } catch { /* ignore */ }
+    } else {
+      try { process.kill(-child.pid, 'SIGKILL') } catch { /* no remaining group members */ }
+    }
+  }
   function waitExit(ms) {
     if (exited) return Promise.resolve(true)
     let timer
@@ -200,11 +220,15 @@ export async function runAcpAttempt(options = {}) {
   async function cleanup() {
     if (!child) return
     try { child.stdin?.end() } catch {}
-    if (exited || await waitExit(END_GRACE_MS)) return
-    signalChild('SIGTERM')
-    if (await waitExit(TERM_GRACE_MS)) return
-    signalChild('SIGKILL')
-    await waitExit(KILL_GRACE_MS)
+    if (!exited && !(await waitExit(END_GRACE_MS))) {
+      signalChild('SIGTERM')
+      if (!(await waitExit(TERM_GRACE_MS))) {
+        signalChild('SIGKILL')
+        await waitExit(KILL_GRACE_MS)
+      }
+    }
+    // The direct child may exit while background descendants survive; always sweep the process tree/group.
+    killResidualTree()
   }
   const onAbort = () => {
     if (aborted) return
@@ -234,7 +258,7 @@ export async function runAcpAttempt(options = {}) {
     resolveDone()
     if (!failure) fail(child.pid ? exitedError() : new TowerError('ACP 进程启动失败：未创建子进程', 'ACP_START_FAILED'))
   })
-  readLines(child.stdout, handleStdoutLine)
+  readLines(child.stdout, handleStdoutLine, () => fail(new TowerError('ACP stdout 单行输出超过上限', 'ACP_OUTPUT_LIMIT')))
   readLines(child.stderr, line => { const text = line.trim(); if (text) emit(`stderr: ${text}`) })
   const canListen = signal && typeof signal.addEventListener === 'function'
   if (canListen) signal.addEventListener('abort', onAbort, { once: true })
@@ -243,7 +267,7 @@ export async function runAcpAttempt(options = {}) {
   try {
     const init = await request('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }, startupTimeoutMs)
     if (!isPlainObject(init)) throw new TowerError('ACP initialize 响应格式无效', 'ACP_PROTOCOL')
-    if (init.protocolVersion !== undefined && init.protocolVersion !== PROTOCOL_VERSION) {
+    if (init.protocolVersion !== PROTOCOL_VERSION) {
       throw new TowerError(`ACP 协议版本不匹配：${clean(init.protocolVersion, 40)}`, 'ACP_PROTOCOL')
     }
     const session = await request('session/new', { cwd: worktree, mcpServers: [] }, startupTimeoutMs)

@@ -3,7 +3,7 @@
     "title": "Mission Tower",
     "label": "Mission Tower",
     "description": "Autonomous iteration for existing GitHub repos, local DSH workspaces and projects. Describe one improvement; it implements, verifies, merges and syncs it.",
-    "detail": "docs/DETAIL.md"
+    "detail": "docs/DETAIL.en.md"
   },
   "title": "Mission Tower",
   "label": "Mission Tower",

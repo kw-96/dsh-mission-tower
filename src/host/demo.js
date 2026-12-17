@@ -87,7 +87,9 @@ const README = `# 今日专注 · Focus Board
 
 /** Create the local demo product repository used by the isolated acceptance mission. */
 export async function prepareDemoRepo(service) {
-  const repoDir = path.join(service.config.stateDir, 'demo', `focus-board-${Date.now().toString(36)}`)
+  const demoRoot = path.join(service.config.stateDir, 'demo')
+  fs.mkdirSync(demoRoot, { recursive: true })
+  const repoDir = fs.mkdtempSync(path.join(demoRoot, `focus-board-${Date.now().toString(36)}-`))
   fs.mkdirSync(path.join(repoDir, 'scripts'), { recursive: true })
   fs.writeFileSync(path.join(repoDir, 'index.html'), INDEX_HTML)
   fs.writeFileSync(path.join(repoDir, 'app.js'), APP_JS)
