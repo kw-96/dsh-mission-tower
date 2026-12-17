@@ -1,0 +1,70 @@
+{
+  "name": "dsh-mission-tower",
+  "version": "0.1.0",
+  "description": "任务塔：面向 DeepSeek Harness 的自驱产品交付插件——人类只负责立项与实际使用体验，系统自主完成发现、规划、实现、独立验证、合并、发布、观测与迭代。",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kw-96/dsh-mission-tower.git"
+  },
+  "homepage": "https://github.com/kw-96/dsh-mission-tower#readme",
+  "bugs": {
+    "url": "https://github.com/kw-96/dsh-mission-tower/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "autonomous-delivery",
+    "self-driving",
+    "mission-control"
+  ],
+  "author": "kw-96",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "src",
+    "docs",
+    "locale",
+    "scripts",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.2 <0.4.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "icon": "icon.svg"
+}

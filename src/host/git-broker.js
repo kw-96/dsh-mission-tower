@@ -1,0 +1,279 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { checkWriteScope } from './policy.js'
+import { redact, safeMessage, sha256, TowerError } from './util.js'
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024
+const SECRET_PATTERN = /(?:gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{24,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/
+
+function scrubbedEnv(extra = {}) {
+  const out = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue
+    if (key.startsWith('DSH_')) continue
+    if (/(?:KEY|PASSWORD|SECRET|TOKEN|CREDENTIAL)/i.test(key)) continue
+    out[key] = value
+  }
+  return { ...out, GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1', GIT_CONFIG_NOSYSTEM: '1', ...extra }
+}
+
+/**
+ * Control-plane-owned Git operations. Workers never write the shared .git
+ * directory: they edit a checked-out worktree and the broker validates and commits.
+ */
+export class GitBroker {
+  constructor({ config, stateDir }) {
+    this.config = config
+    this.stateDir = stateDir
+    this.worktreesRoot = path.join(stateDir, 'worktrees')
+    this.verifyRoot = path.join(stateDir, 'verify')
+    this.mirrorsRoot = path.join(stateDir, 'git')
+    this.emptyGitConfig = path.join(stateDir, 'gitconfig-empty')
+    fs.mkdirSync(this.emptyGitConfig, { recursive: true })
+    fs.writeFileSync(path.join(this.emptyGitConfig, 'config'), '', { flag: 'a' })
+    this.askpassPath = path.join(stateDir, process.platform === 'win32' ? 'git-askpass.cmd' : 'git-askpass.sh')
+    if (process.platform === 'win32') {
+      fs.writeFileSync(this.askpassPath, '@echo off\r\nif /I "%1"=="Username" (\r\n  echo x-access-token\r\n) else (\r\n  echo %MT_GIT_TOKEN%\r\n)\r\n')
+    } else {
+      fs.writeFileSync(this.askpassPath, '#!/bin/sh\ncase "$1" in\n  Username*) printf "%s" "x-access-token" ;;\n  *) printf "%s" "$MT_GIT_TOKEN" ;;\nesac\n')
+      fs.chmodSync(this.askpassPath, 0o700)
+    }
+  }
+
+  async githubToken() {
+    const cfg = this.config.forge.github
+    const token = this.tokenResolver ? await this.tokenResolver(cfg.tokenEnv, cfg.credentialRef) : (process.env[cfg.tokenEnv] || '')
+    if (!token) throw new TowerError(`未配置 GitHub 凭据引用 ${cfg.credentialRef}`, 'GITHUB_NO_TOKEN')
+    return token
+  }
+
+  githubRemoteUrl(mission) {
+    const cfg = this.config.forge.github
+    return `${cfg.gitBaseUrl}/${mission.repo.owner}/${mission.repo.repo}.git`
+  }
+
+  async run(args, opts = {}) {
+    const cwd = opts.cwd
+    const commandArgs = [
+      '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`,
+      '-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false', '-c', 'advice.detachedHead=false',
+      ...args,
+    ]
+    return new Promise((resolve, reject) => {
+      execFile('git', commandArgs, {
+        cwd, encoding: 'utf8', timeout: opts.timeoutMs || 60000, maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true, env: scrubbedEnv({ GIT_CONFIG_GLOBAL: path.join(this.emptyGitConfig, 'config'), ...(opts.env || {}) }),
+      }, (error, stdout, stderr) => {
+        if (error) {
+          const message = String(stderr || error.message || '').trim().slice(0, 800)
+          const wrapped = new TowerError(`git ${args[0] || ''} 失败：${message || safeMessage(error)}`, opts.code || 'GIT_COMMAND_FAILED', { args: args.slice(0, 3) })
+          wrapped.stdout = String(stdout || '')
+          wrapped.stderr = String(stderr || '')
+          reject(wrapped)
+          return
+        }
+        resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') })
+      })
+    })
+  }
+
+  /** Run Git and return raw stdout bytes (for inspecting staged blobs without following worktree state). */
+  runBuffer(args, opts = {}) {
+    const commandArgs = [
+      '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`,
+      '-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false', '-c', 'advice.detachedHead=false',
+      ...args,
+    ]
+    return new Promise((resolve, reject) => {
+      execFile('git', commandArgs, {
+        cwd: opts.cwd, encoding: 'buffer', timeout: opts.timeoutMs || 60000, maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true, env: scrubbedEnv({ GIT_CONFIG_GLOBAL: path.join(this.emptyGitConfig, 'config'), ...(opts.env || {}) }),
+      }, (error, stdout, stderr) => {
+        if (error) { reject(new TowerError(`git ${args[0] || ''} 失败：${safeMessage(error)}`, opts.code || 'GIT_COMMAND_FAILED')); return }
+        resolve(stdout)
+      })
+    })
+  }
+
+  mirrorPath(mission) {
+    return path.join(this.mirrorsRoot, `${mission.id}.git`)
+  }
+
+  async prepareMirror(mission) {
+    const mirror = this.mirrorPath(mission)
+    const branch = mission.repo.defaultBranch || 'main'
+    if (mission.repo.provider === 'github') {
+      const url = this.githubRemoteUrl(mission)
+      const token = await this.githubToken()
+      const authEnv = { GIT_ASKPASS: this.askpassPath, GIT_TERMINAL_PROMPT: '0', MT_GIT_TOKEN: token }
+      if (!fs.existsSync(mirror)) {
+        await this.run(['clone', '--bare', '--no-hardlinks', url, mirror], { timeoutMs: 180000, env: authEnv })
+      }
+      // GitHub's authoritative base branch lives on the remote; keep the managed local mirror in sync.
+      await this.run(['-C', mirror, 'fetch', '--prune', '--no-tags', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeoutMs: 120000, env: authEnv })
+      const remoteSha = (await this.run(['-C', mirror, 'rev-parse', `refs/remotes/origin/${branch}`], { timeoutMs: 30000 })).stdout.trim()
+      await this.run(['-C', mirror, 'update-ref', `refs/heads/${branch}`, remoteSha], { timeoutMs: 30000 })
+      return { mirrorPath: mirror, baseSha: remoteSha, branch }
+    }
+    const source = path.resolve(mission.repo.path || '')
+    if (!fs.existsSync(source)) throw new TowerError(`本地仓库不存在：${source}`, 'REPO_NOT_FOUND')
+    if (!fs.existsSync(path.join(source, '.git'))) throw new TowerError(`不是 Git 仓库：${source}`, 'REPO_NOT_GIT')
+    if (!fs.existsSync(mirror)) {
+      await this.run(['clone', '--bare', '--no-hardlinks', source, mirror], { timeoutMs: 120000 })
+    } else {
+      await this.run(['-C', mirror, 'fetch', '--prune', 'origin'], { timeoutMs: 120000 })
+    }
+    let baseSha
+    try {
+      baseSha = (await this.run(['-C', mirror, 'rev-parse', `refs/heads/${branch}`], { timeoutMs: 30000 })).stdout.trim()
+    } catch {
+      // A fresh bare clone of a non-bare repo maps source branch to refs/heads; tolerate origin/<branch> fallback.
+      baseSha = (await this.run(['-C', mirror, 'rev-parse', `refs/remotes/origin/${branch}`], { timeoutMs: 30000, code: 'BASE_BRANCH_MISSING' })).stdout.trim()
+      await this.run(['-C', mirror, 'update-ref', `refs/heads/${branch}`, baseSha], { timeoutMs: 30000 })
+    }
+    return { mirrorPath: mirror, baseSha, branch }
+  }
+
+  /** Push a control-plane branch to its GitHub remote without exposing the token in argv or files. */
+  async pushBranch(mission, branch, expectedHead) {
+    if (mission.repo.provider !== 'github') return
+    const mirror = this.mirrorPath(mission)
+    const token = await this.githubToken()
+    const head = (await this.run(['-C', mirror, 'rev-parse', `refs/heads/${branch}`], { timeoutMs: 30000 })).stdout.trim()
+    if (expectedHead && head !== expectedHead) throw new TowerError('待推送分支 head 与验证证据不一致', 'PUSH_HEAD_MISMATCH')
+    await this.run(['-C', mirror, 'push', 'origin', `refs/heads/${branch}:refs/heads/${branch}`], { timeoutMs: 120000, env: { GIT_ASKPASS: this.askpassPath, GIT_TERMINAL_PROMPT: '0', MT_GIT_TOKEN: token } })
+  }
+
+  /** Make a merged commit available locally (needed when GitHub creates a distinct merge commit). */
+  async ensureCommit(mission, sha) {
+    const mirror = this.mirrorPath(mission)
+    try {
+      await this.run(['-C', mirror, 'cat-file', '-e', `${sha}^{commit}`], { timeoutMs: 30000 })
+      return
+    } catch { /* fetch below */ }
+    if (mission.repo.provider === 'github') {
+      await this.prepareMirror(mission)
+      try {
+        await this.run(['-C', mirror, 'cat-file', '-e', `${sha}^{commit}`], { timeoutMs: 30000 })
+        return
+      } catch { /* try explicit fetch */ }
+      const token = await this.githubToken()
+      const authEnv = { GIT_ASKPASS: this.askpassPath, GIT_TERMINAL_PROMPT: '0', MT_GIT_TOKEN: token }
+      await this.run(['-C', mirror, 'fetch', '--no-tags', 'origin', sha], { timeoutMs: 120000, env: authEnv, code: 'MERGED_COMMIT_UNAVAILABLE' })
+      await this.run(['-C', mirror, 'cat-file', '-e', `${sha}^{commit}`], { timeoutMs: 30000, code: 'MERGED_COMMIT_UNAVAILABLE' })
+      return
+    }
+    throw new TowerError(`找不到合并提交 ${sha}`, 'MERGED_COMMIT_UNAVAILABLE')
+  }
+
+  baseSha(mission) {
+    const branch = mission.repo.defaultBranch || 'main'
+    return this.run(['-C', this.mirrorPath(mission), 'rev-parse', `refs/heads/${branch}`], { timeoutMs: 30000 }).then(r => r.stdout.trim())
+  }
+
+  async createWorktree(mission, task, attemptId) {
+    const { mirrorPath, baseSha } = await this.prepareMirror(mission)
+    const suffix = String(attemptId).slice(-8)
+    const branch = `mission-tower/${task.id}-${suffix}`
+    const dir = path.join(this.worktreesRoot, mission.id, `${task.id}-${suffix}`)
+    fs.mkdirSync(path.dirname(dir), { recursive: true })
+    if (fs.existsSync(dir)) await this.removeWorktree(mission, dir)
+    await this.run(['-C', mirrorPath, 'worktree', 'add', '-b', branch, dir, baseSha], { timeoutMs: 60000 })
+    return { worktreePath: dir, branch, baseSha, mirrorPath }
+  }
+
+  async changedFiles(worktreePath) {
+    const { stdout } = await this.run(['-C', worktreePath, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], { timeoutMs: 30000 })
+    const files = []
+    for (const entry of stdout.split('\0')) {
+      if (!entry || entry.length < 4) continue
+      const file = entry.slice(3)
+      if (file) files.push(file.replace(/\\/g, '/'))
+    }
+    return [...new Set(files)]
+  }
+
+  /** Validate the staged index blobs (not the mutable worktree) before creating a commit. */
+  async validateStaged(worktreePath, files, task, mission) {
+    const scope = checkWriteScope(files, task, mission)
+    if (!scope.ok) throw new TowerError(`变更命中策略：${scope.violations.map(v => `${v.path}（${v.reason}）`).join('；')}`, 'POLICY_SCOPE_VIOLATION', { violations: scope.violations })
+    for (const file of files) {
+      const { stdout } = await this.run(['-C', worktreePath, 'ls-files', '-s', '-z', '--', file], { timeoutMs: 30000 })
+      const entry = stdout.split('\0').find(item => item.length > 0)
+      if (!entry) continue
+      const match = entry.match(/^(\d+) ([0-9a-f]+) \d+\t(.+)$/s)
+      if (!match) throw new TowerError(`无法解析暂存对象：${file}`, 'STAGED_OBJECT_INVALID')
+      const mode = match[1]
+      const objectSha = match[2]
+      if (mode === '120000') throw new TowerError(`不允许提交符号链接：${file}`, 'POLICY_SYMLINK')
+      if (mode === '160000') throw new TowerError(`不允许提交子模块：${file}`, 'POLICY_GITLINK')
+      const size = Number((await this.run(['-C', worktreePath, 'cat-file', '-s', objectSha], { timeoutMs: 30000 })).stdout.trim())
+      if (size > MAX_FILE_BYTES) throw new TowerError(`文件过大（>${MAX_FILE_BYTES} 字节）：${file}`, 'POLICY_FILE_TOO_LARGE')
+      const buf = await this.runBuffer(['-C', worktreePath, 'cat-file', 'blob', objectSha], { timeoutMs: 30000 })
+      if (buf.includes(0)) throw new TowerError(`不允许提交二进制文件：${file}`, 'POLICY_BINARY_FILE')
+      const textContent = buf.toString('utf8')
+      if (SECRET_PATTERN.test(textContent)) throw new TowerError(`变更疑似包含秘密凭据：${file}`, 'POLICY_SECRET_LEAK')
+    }
+  }
+
+  /** Stage first, validate the exact staged index blobs, then commit without re-reading the worktree. */
+  async collectAndCommit(mission, task, attempt, worktreePath, branch) {
+    await this.run(['-C', worktreePath, 'add', '-A', '--', '.'], { timeoutMs: 30000 })
+    const staged = await this.run(['-C', worktreePath, 'diff', '--cached', '--name-only', '-z', '--no-renames'], { timeoutMs: 30000 })
+    const files = [...new Set(staged.stdout.split('\0').filter(Boolean).map(file => file.replace(/\\/g, '/')))].sort()
+    if (files.length === 0) return { changed: false, files: [], summary: 'Worker 未产生任何文件改动' }
+    await this.validateStaged(worktreePath, files, task, mission)
+    const message = `mission-tower(${task.id}): ${(task.title || '实现任务').slice(0, 120)}\n\nTask: ${task.id}\nAttempt: ${attempt.id}`
+    await this.run(['-C', worktreePath, '-c', 'user.name=Mission Tower Bot', '-c', 'user.email=mission-tower-bot@local', 'commit', '--no-verify', '-m', message], { timeoutMs: 30000 })
+    const headSha = (await this.run(['-C', worktreePath, 'rev-parse', 'HEAD'], { timeoutMs: 30000 })).stdout.trim()
+    const baseSha = attempt.baseSha
+    const statOut = (await this.run(['-C', worktreePath, 'diff', '--stat', `${baseSha}..${headSha}`], { timeoutMs: 30000 })).stdout.trim()
+    const numstat = (await this.run(['-C', worktreePath, 'diff', '--numstat', `${baseSha}..${headSha}`], { timeoutMs: 30000 })).stdout.trim()
+    return { changed: true, files, headSha, branch, baseSha, diffStat: statOut, numstat, diffHash: sha256(files.join('\n') + headSha), summary: `${files.length} 个文件变更` }
+  }
+
+  async createVerifyWorktree(mission, change) {
+    const mirror = this.mirrorPath(mission)
+    const dir = path.join(this.verifyRoot, mission.id, `${change.id}-${Date.now().toString(36)}`)
+    fs.mkdirSync(path.dirname(dir), { recursive: true })
+    await this.run(['-C', mirror, 'worktree', 'add', '--detach', dir, change.headSha], { timeoutMs: 60000 })
+    return dir
+  }
+
+  async removeWorktree(mission, worktreePath) {
+    const resolved = path.resolve(worktreePath)
+    const allowedRoots = [path.resolve(this.worktreesRoot), path.resolve(this.verifyRoot)]
+    if (!allowedRoots.some(root => resolved.startsWith(root + path.sep))) return false
+    const mirror = this.mirrorPath(mission)
+    try { await this.run(['-C', mirror, 'worktree', 'remove', '--force', resolved], { timeoutMs: 30000 }) } catch { /* best effort */ }
+    try { await this.run(['-C', mirror, 'worktree', 'prune'], { timeoutMs: 30000 }) } catch { /* best effort */ }
+    return true
+  }
+
+  async readFileAt(mission, sha, filePath) {
+    const clean = String(filePath).replace(/\\/g, '/').replace(/^\/+/, '')
+    if (clean.split('/').includes('..')) throw new TowerError('非法文件路径', 'PATH_INVALID')
+    const { stdout } = await this.run(['-C', this.mirrorPath(mission), 'show', `${sha}:${clean}`], { timeoutMs: 30000 })
+    return stdout
+  }
+
+  /** Atomic compare-and-swap fast-forward merge for the LocalGitProvider. */
+  async mergeLocal(mission, change) {
+    const mirror = this.mirrorPath(mission)
+    const baseRef = `refs/heads/${change.baseRef}`
+    const current = (await this.run(['-C', mirror, 'rev-parse', baseRef], { timeoutMs: 30000 })).stdout.trim()
+    if (current !== change.baseSha) throw new TowerError('目标分支在验证后已前进，需要基于最新基线重验', 'MERGE_BEHIND')
+    try {
+      await this.run(['-C', mirror, 'merge-base', '--is-ancestor', current, change.headSha], { timeoutMs: 30000, code: 'MERGE_NOT_FAST_FORWARD' })
+    } catch (error) {
+      throw new TowerError('变更不是基线快进，拒绝合并', 'MERGE_NOT_FAST_FORWARD')
+    }
+    await this.run(['-C', mirror, 'update-ref', baseRef, change.headSha, current], { timeoutMs: 30000, code: 'MERGE_CAS_FAILED' })
+    const after = (await this.run(['-C', mirror, 'rev-parse', baseRef], { timeoutMs: 30000 })).stdout.trim()
+    if (after !== change.headSha) throw new TowerError('合并后重读目标分支失败', 'MERGE_READBACK_FAILED')
+    return { merged: true, sha: change.headSha, baseSha: after }
+  }
+}
+
+export { scrubbedEnv, SECRET_PATTERN }

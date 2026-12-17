@@ -1,78 +1,174 @@
 # 任务塔（dsh-mission-tower）
 
-> 面向 DeepSeek Harness（DSH）的 7×24 自驱产品交付插件：**人类只负责立项和实际使用产品，其余交给系统自行运转**——从真实使用信号里发现问题，自主规划、实现、独立验证、合入、发布到可体验环境，再根据使用结果决定下一步。
+> 面向 DeepSeek Harness（DSH）的自驱产品交付插件：**人类只负责立项和实际使用产品体验，其余交给系统自行运转**——从真实使用信号里发现问题，自主规划、实现、独立验证、合入、发布到可体验环境，再根据使用结果学习和决定下一步。
 
-**当前状态：设计阶段。** 本仓库目前只有可行性评估、自治运行模型、目标架构与路线图，尚无实现代码；已公开托管于 GitHub，未安装到任何 DSH profile，也未发布到 npm。
-
-## 名称
-
-- **插件名 / 包名**：`dsh-mission-tower`（暂定；2026-12-17 检索 npm registry 与 GitHub `kw-96/dsh-mission-tower` 时未发现同名占用）
-- **中文名**：任务塔
-- **`mission` 的含义**：带目标、体验标准、预算与停止条件的长周期任务，区别于一次性对话或单次提示。
-- **`tower` 的含义**：与 [PR 防护塔（dsh-pr-tower）](https://github.com/kw-96/dsh-pr-tower/tree/86c37f0) 同属塔系插件。防护塔负责 PR 合入之后的审查与修复，任务塔负责从立项与真实使用反馈出发主动发现、交付与持续迭代。
-
-**术语约定**：实现角色称 Worker（构建者）；独立验证者称 Verifier，评估根（验收集、隐藏/留出场景、门禁与指标口径）由独立的 Evaluation Steward 维护；体验面指人类实际使用的产品入口，体验通道指把版本自动送到体验面的发布环；治理文件统一称《任务章程》。
-
-## 一句话结论
-
-**可以做出一个“人类只立项和体验”的自驱交付系统，但它的难点不是让模型多写代码，而是让系统在无人逐事审批时仍然可信、可恢复、可回滚、不跑偏。** 可行路径是：把人类治理前移到一次性的《任务章程》（意图、目标、预算、授权与红线），用独立可执行验证、GitHub 规则集与合并队列、渐进发布与自动回滚兜底，以真实使用信号作为最终裁判，并把 Worker 放进拿不到 GitHub/部署/控制面高权凭据的独立信任域（仅经受限模型网关访问模型）。产品市场契合与品味无法由模型闭门替代；人类“实际使用”不是可选项，而是这个闭环里不可替代的真实信号。
+**当前状态：首版已实现（v0.1.0）。** 已在 **32197 隔离部署的 DSH 0.3.0-rc.2 web 实例**（`render205`，`~/dsh-rc-workhub`）完成真实 ACP Worker 的端到端闭环验收：UI 快速立项 → Worker 修改真实代码 → 独立验收 → 合并 → 发布体验面 → 观察窗采纳 → 真实错误/反馈信号生成 Finding → 自主创建任务 → 再次修复并发布 → Finding 关闭。全程未触碰本机桌面实例。
 
 ## 人类只做两件事
 
-| 人类动作 | 发生频率 | 具体含义 |
+| 人类动作 | 频率 | 内容 |
 |---|---|---|
-| **立项** | 每个项目一次（方向、预算或红线根本变化时修订） | 给出想做什么、给谁用、怎样算好，确认预算、体验入口与几条硬红线；系统编译成《任务章程》并完成可自驱性预检 |
-| **体验** | 随时、自然发生 | 像真实用户一样使用产品；愿意时可留一句感受，也可以什么都不留。遥测、崩溃、性能、行为与反馈共同构成体验信号 |
+| **立项** | 每个项目一次 | 说清初心、目标用户、北极星指标与体验入口，选择仓库与预算/授权上限/红线。系统一次预检后开始自治；运行期不需要审批任务、PR、合并或发布 |
+| **体验** | 随时 | 打开体验面真实使用产品；右下角可一键“顺手 / 不顺手”或留一句感受。错误、页面访问、性能与反馈自动汇入系统 |
 
-除此之外——选题、写规格、拆任务、定优先级、写代码、验证、开合 PR、发布、盯指标、写缺陷报告、回滚、复盘——由系统在章程与预算内自主完成。**任何要求人类按任务或按版本做例行审批的设计，都视为缺陷或超出授权的例外，而不是工作流。** 人类只保留非例行的急停与收回授权权力。
+急停（暂停/恢复/停止）是唯一的非例行人工操作；超出当前授权的事项会作为非阻塞的「授权缺口」提示展示（首版不提供在线章程修订，相关任务保持停车）。
 
-## 文档导航
+## 快速开始
+
+要求：DSH `>=0.3.0-rc.2 <0.4.0`（已在 0.3.0-rc.2 上验证），Node.js ≥ 24（使用内置 `node:sqlite`，零外部依赖）。
+
+**只在独立 DSH 实例或专用 profile 安装，不要在正在使用的桌面 profile 上开发/重载。**
+
+```bash
+# 在一个隔离的 DSH profile（例如测试实例的 web profile）中安装
+dsh plugin --profile web add file:/path/to/dsh-mission-tower
+# 或在隔离 PWA/常驻实例上创建专用 profile
+dsh --profile mission-tower --from-default-profile web
+dsh plugin --profile mission-tower add file:/path/to/dsh-mission-tower
+```
+
+在 profile 的 `cordis.patch.yml` 配置 Worker 与探针端口（完整示例见 [deploy/install-test-instance.sh](./deploy/install-test-instance.sh)）：
+
+```yaml
+- id: dsh-mission-tower
+  config:
+    stateDir: /home/me/.dsh/mission-tower
+    autoTick: true
+    tickIntervalMs: 1500
+    worker:
+      adapter: acp
+      isolation: same-user          # 本地可丢弃试点；生产自驱应使用 external 信任域
+      nodePath: /path/to/node
+      dshBin: /path/to/@deepseek-ai/dsh/lib/bin.js
+      dshHome: /home/me/.dsh/mission-tower/worker-home
+      timeoutMs: 180000
+    forge:
+      defaultProvider: local        # 或 github（需配置凭据引用）
+      github:
+        tokenEnv: MISSION_TOWER_GITHUB_TOKEN
+        credentialRef: MISSION_TOWER_GITHUB_TOKEN
+    experience:
+      host: 127.0.0.1
+      port: 19393
+    release:
+      observationWindowMs: 5000
+      rollbackOnGuardrail: true
+```
+
+重启该隔离实例后，在 DSH 左侧栏打开 **任务塔**。首次使用可点「快速演示立项」：插件会生成一个本地静态产品仓库（今日专注 · Focus Board，含一个真实待办计数缺陷）、启动真实 DSH ACP Worker 修复、独立验收、合并、发布并通过探针接收真实反馈。
+
+### 在 32197 隔离实例部署
+
+仓库自带 [deploy/deploy-test.ps1](./deploy/deploy-test.ps1) 与 [deploy/install-test-instance.sh](./deploy/install-test-instance.sh)：打包当前代码 → 上传 `render205`（gih-d-32197）→ 备份并把插件安装进 `~/dsh-rc-workhub/home/profiles/web` → 写入 Mission Tower 配置 → 重启隔离实例。脚本不会操作本机桌面 `desktop` profile。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy\deploy-test.ps1
+```
+
+访问地址与本次启动 token 在远端 `~/dsh-rc-workhub/logs/web.log`，可用 `ssh render205 "grep -o 'token=[A-Za-z0-9_-]*' ~/dsh-rc-workhub/logs/web.log | tail -1"` 获取。体验面预览绑定在远端 `127.0.0.1:19393`，需要公网体验时配置 `experience.host/publicBaseUrl` 与发布代理。
+
+## 工作原理（首版已实现）
+
+```text
+人类立项/章程预检
+      │
+      ▼
+策略引擎 + 预算熔断 + 自治授权（R0/R1/R2；R3 禁止/受限不入普通任务）
+      │
+      ▼
+体验探针（访问/错误/性能/一键反馈）──► 去重 Finding ──► Experiment 实验卡
+      │                                                    │
+      ▼                                                    ▼
+SQLite WAL 账本 ──► 调度器/租约 ──► 隔离工作树 ──► ACP Worker 编辑代码
+                                                          │
+控制面校验作用域/受保护路径/秘密/大文件 ◄────────────────┘
+      │ 受控提交（无 shell Git、禁 hooks/filters）
+      ▼
+独立验证：验收命令 + 文件断言（可选新鲜上下文 ACP Verifier）+ 证据绑定 headSha
+      │
+      ▼
+LocalGitProvider（离线/隔离）或 GitHub 适配器（PR/VerificationReporter Check/锁 head 合并）
+      │
+      ▼
+Release Controller：不可变体验制品 → 原子指针切换 → 观察窗 → 护栏越线自动回滚 / 采纳并经验入库
+      │
+      └──────────────► 体验面继续使用，产生下一轮信号
+```
+
+### 已实现模块
+
+| 模块 | 位置 | 职责 |
+|---|---|---|
+| Host 入口 / RPC | `index.js`、`src/host/rpc.js` | 启动控制面，注册 `/api/missiontower/*` 已认证 RPC |
+| 账本 | `src/host/store.js` | SQLite WAL 单写事务；records/events/signals/ledger/leases；备份与原始信号保留期清理 |
+| 立项与策略 | `src/host/charter.js`、`policy.js` | 确定性章程编译、校验、风险级别、受保护路径、作用域检查、预算状态 |
+| 控制面 | `src/host/service.js` | 预检、启动、自动 tick、Attempt 调度、状态机恢复、预算熔断、自动升降档、Host 外急停文件、快照 |
+| 租约/提交 | `src/host/git-broker.js` | 受管裸仓库/工作树；暂存后按 index blob 校验作用域/受保护路径/符号链接/大文件/二进制/秘密再提交；本地 CAS 快速合并、GitHub 分支推送（askpass，不落盘 token）；无 shell Git、禁 hooks/fsmonitor、隔离 Git 配置 |
+| Worker 运行时 | `src/host/worker.js`、`acp-runtime.js` | `dsh --profile acp` NDJSON JSON-RPC 出进程驱动；拒绝所有权限请求；超时/取消清理进程；独立 Worker DSH_HOME 与禁用遥测的 overlay |
+| 独立验证 | `src/host/verifier.js` | 在独立 detached 工作树运行验收命令/文件断言；可选新鲜上下文 ACP Verifier；证据绑定确切 head |
+| Forge | `src/host/forge.js`、`github.js` | LocalGitProvider（离线/隔离，内联于 forge.js）；GitHub REST（PR、Check Run、锁 sha 合并、错误分类、token 脱敏） |
+| 发布/回滚 | `src/host/release.js` | 从合并提交构建不可变制品、哈希目录、体验通道指针、观察窗、回滚到上一良好版本 |
+| 体验闭环 | `src/host/experience.js`、`analytics.js`、`strategy.js` | 自托管 `probe.js` + 一键反馈控件 + preview 注入；信号聚合与 Finding；实验卡与任务生成；采纳/回滚/学习 |
+| 演示试点 | `src/host/demo.js` | 生成离线 Focus Board 产品与真实 bug 修复任务，供隔离实例验收 |
+| Mission Control UI | `client.js` | 侧栏入口「任务塔」：总览、立项向导、体验信号、任务与证据、发布、预注册自动升档、急停；无日常审批按钮 |
+| 兼容与元数据 | `package.json`、`cordis.patch.yml`、`locale/`、`icon.svg`、`docs/DETAIL.md` | DSH bundle / Client 模块 / Plugin Manager 元数据 |
+
+## 兼容的代码宿主
+
+- **LocalGitProvider（默认，隔离验收使用）**：本地 Git 仓库路径；控制面克隆受管裸仓库、在 worktree 中让 Worker 修改、校验后提交，合并为单飞、锁 head 的 CAS 快速合并。无需任何 GitHub 凭据。
+- **GitHub（已实现 REST 与受控推送）**：通过 `forge.defaultProvider: github` 并配置 `mission.repo.owner/repo` 与凭据引用（环境变量或 DSH credentials）启用。使用 GitHub App/PAT 的 `contents/pull_requests/checks` 能力创建 PR、签发 `mission-tower/verified` Check Run、带 `sha` 锁 head 合并；Git 认证通过临时 `GIT_ASKPASS` + 仅子进程内存环境变量完成，token 不写入参数/文件/账本。**在 32197 隔离实例上未连接真实 GitHub（该机没有 GitHub 凭据），该路径通过本地 mock HTTP 单元测试验证，接入真实仓库前需按你的仓库规则集与 App 权限做一次实测。**
+
+## 测试与验收
+
+```bash
+node scripts/check.mjs          # manifest / locale / Client 注册 / 全部 JS 语法
+node --test test/acp-runtime.test.mjs test/github.test.mjs test/core.test.mjs
+```
+
+当前 24 项自动化测试全部通过（Node 26.13 本机单元/集成测试，不启动 DSH 桌面实例）：
+
+- 完整闭环：立项→构建→独立验证→合并→发布→观察→采纳；证据门禁与 preview 探针注入。
+- 体验闭环：真实错误信号→去重 Finding→Experiment→自主任务→修复→发布→采纳→Finding resolved。
+- 护栏越线：3 个 release 错误触发自动回滚、`outcome=rolled_back`、自治降档。
+- 预算触顶自动暂停派发；受保护路径写入被策略拒绝；外部急停文件、人工暂停/恢复/停止持久化。
+- 预注册证据达标后 R1→R2 自动升档；Host 重启回收丢失 Worker 租约并重新执行。
+- 同一账本仅一个 leader；旧 Host 释放后新实例自动接管调度。
+- 暂停/急停中止在途 Worker（不提交/合并/发布）；并发任务发布串行化且只保留一个 active 版本；探针 release 归属由服务端指针决定；账本一致性备份。
+- ACP 协议（正常/权限拒绝/未知请求/上报 usage/错误/超时/取消）与 GitHub REST（错误分类、token 脱敏、锁 sha 合并、Check Run）单元测试。
+
+**32197 隔离实例实测**（`render205` 的 `~/dsh-rc-workhub`，DSH 0.3.0-rc.2，端口 19392）：
+
+- 通过 Mission Control 点击「快速演示立项」，真实 ACP + DeepSeek 模型 Worker 修复 `app.js` 的 `remainingCount`，独立验收 `node scripts/verify.mjs` 通过，合并、发布 v1，观察窗后 `adopted`；Mission Control 显示经证实改进 1、直通自治率 100%、例行人工动作 0。
+- 体验端 preview 与 `probe.js` 可访问，探针注入、错误/性能/positive/negative 反馈写入均 200，错误 token 返回 401；页面真实勾选待办后计数从“还剩 2 项”更新为“还剩 1 项”。
+- 注入真实负面反馈后，系统自动生成 Finding/Experiment 与第二项任务，真实 Worker 修改代码并发布 v2，观察后采纳，Finding 关闭；最终 2 项经证实改进、2 个发布（v1 superseded、v2 active）、0 例行人工动作。
+- 重启隔离实例后插件自动恢复、状态与 UI 保持一致；`dsh-workhub` 仍在同一隔离 profile 中正常保留。
+
+## 首版范围与诚实边界
+
+- **硬隔离仍是部署前提**：默认/本次验收使用 `isolation: same-user`，UI 明确显示“同用户（软隔离）”警告；DSH 本地沙箱只限制写且不隔离读取/网络。真正无人值守生产需把 Worker/Verifier 放入独立低权 OS 账户/容器/VM，并在配置声明 `isolation: external`。
+- **自主策略首版为确定性启发式**：立项章程编译、Finding→Experiment→Task 与优先级为确定性规则；尚未接入独立 LLM 战略规划角色，但 ACP Worker 与可选 ACP Verifier 是真实 DSH Agent。产品发现与多目标实验统计（A/B、holdout）留待后续阶段。
+- **章程参数**：`maxNewTasksPerDay`、每日预算/CI 分钟、并发、每任务尝试次数、连续失败熔断与 `maxConsecutiveFailures` 均已生效；`explorationRatio` 作为后续实验平台的预留参数，首版尚未驱动探索配额或 A/B 实验。
+- **预算硬限额**：控制面在派发前检查并在账本熔断；模型网关与 CI 账户侧独立硬限额是生产部署需要配置的外部执行点，插件不能替代网关侧限额。
+- **GitHub 实时集成**：REST/推送/合并路径已实现并单测；未在隔离实例用真实 GitHub 凭据实测。生产使用请配置专用 GitHub App/最小权限与 checks-only 0 人工批准 Rulesets。
+- **R3 永不自动化清单**（法律签署、实名、根凭据等）不进入任务；风险任务仅允许 R0/R1/R2，升级由预注册证据自动决定。
+- 探针写入令牌只可写指定 Mission 的信号；不读取、不代理任何 DSH 桌面会话或凭据。
+
+## 设计文档
+
+设计阶段的研究与目标模型仍保留在以下文档中；实现范围与差异以本 README 为准：
 
 | 文档 | 内容 |
 |---|---|
-| [可行性评估](./docs/01-feasibility.md) | 结论与评分、DSH 与 PR 防护塔的真实能力与硬边界、原有六条构思的重新评估、外部平台与研究证据、风险与前提 |
-| [目标架构](./docs/02-architecture.md) | 受托自治架构、信任域、控制面/执行面/体验面、模块与 Agent 角色、生命周期、安全隔离、合并发布、DSH 能力映射、数据模型与界面 |
-| [路线图与验收](./docs/03-roadmap.md) | 从技术尖刺到 30 天零例行人工审批试点的阶段、每阶段验收标准、质量与体验指标、启动前检查 |
-| [自治运行模型](./docs/04-self-driving-loop.md) | 人类只立项与体验如何落地：章程编译、自驱八阶段闭环、体验探针、自主选题与反指标游戏、受控交付、学习与静息、自治度度量 |
-
-## 核心判断
-
-1. **人类是委托人与体验者，不是审批队列。** 立项给出意图、目标用户、完整体验标准、授权、预算与红线；系统在此之前说清楚，在此之后自主决定。路线图、任务、PR、发布都不再逐项确认。
-2. **闭环的单位是“经真实使用验证的体验改进”，不是 PR。** 合入、甚至发布成功都不算完成；变更到达体验面、目标指标被观察、护栏不退化，记录 `outcome=adopted`（或达到正阈值的 `iterate`）才计入经证实改进；回滚、证伪与证据不足只计有效学习。没有就绪价值时系统静息，不为显得忙碌而造任务。
-3. **平台层面“无需人工审核的自动合并”可行，但有明确前提。** GitHub App 身份 + 只要求必需状态检查、不要求人工 review 的 Rulesets + auto-merge 或 merge queue；任务塔的 `VerificationReporter` 必须对每个确切 head（原生队列下含 `merge_group` 整合 head）签发必需检查，新提交无新签名不可合并；不使用自我批准或 bypass。个人公开仓库可用 Rulesets 与 auto-merge，个人仓库的 merge queue 受计划限制，此时用控制面单飞锁 head 队列；坚持人工审核 `main` 的仓库在立项预检时即判定不自驱兼容，不能靠插件绕过。
-4. **独立验证是自治的信任基础，且必须多层。** 确定性测试/构建/安全检查 + 新鲜受限上下文的 Verifier + 安全/UX/可访问性等专业审查 + 金丝雀与自动回滚。验收套件、隐藏/留出场景、CI 信任根与记分板属于受保护评估根，由独立 Evaluation Steward 维护，实现 Worker 不可写；评估根变更须提议/批准分离并旧/新评估器影子重跑。模型自述完成只触发验证，不是通过。测试全绿仍可能掩盖架构退化，需要复杂度、依赖方向、变异测试与逃逸缺陷等长期护栏。
-5. **真实使用是最终信号，但要诚实面对它的边界。** 遥测、崩溃、性能、行为漏斗、合成核心旅程与轻量反馈都要有；采集默认最小化、可关闭，且反馈/遥测与 Issue 一样是不可信输入，防提示注入。模型模拟用户只能帮助提出假设，不能代替真实采用、信任、付费意愿与品味。
-6. **权限必须是系统边界，不是提示词。** 在已查证的 DSH 0.3.x 中，三平台沙箱只限制写入（Windows 还是 partial）且网络与读取不受限，同 OS 用户可读凭据文件；因此必须靠外部信任域：Worker 运行在独立低权限 OS 账户/容器/VM 的专用加固 DSH profile 中（可经 ACP/SDK 出进程驱动，自定义 `workspace-write + never`、移除无关工具/遥测并拒绝一切权限请求），只产出受控工作树改动与测试证据，不持 Bot、Git、推送、合并与部署凭据，模型访问仅经受限网关短时令牌或本地代理。控制面独占外部写凭据，自己提交、开 PR、合并、发布；预算硬限额设在模型网关与 CI 账户侧。
-7. **7×24 由常驻部署与持久状态机共同保证。** DSH 没有内置守护进程；需用独立 `DSH_HOME` 的专用常驻实例（在 profile patch 禁用 HMR、关闭默认遥测与会话日志上传）、外部服务/任务计划托管与健康重启，并保留 Host 不可写的外部急停与凭据吊销。任务塔自己拥有持久账本、租约、意图日志、幂等键与重启对账；`schedule`、`goal`、Ralph、`workflow`、`jobs` 都不能充当耐久调度队列。
-8. **这是可落地的工程目标，不是“任何产品都能无人成功”的承诺。** 现有证据多为窄域、强约束或第一方实践；全关人工审查也曾出现维护性退化与回退。路线图因此先用低爆炸半径、可观测、可回滚的产品做真实试点：人类只在立项时授权上限与自动升档规则，运行期由预注册证据自动升降档；上游/核心运维等残余外部依赖会被如实披露。验收看零例行人工审批、经证实改进、变更失败率、恢复时间与人类是否感到变好。
-
-## 双塔关系
-
-```text
-任务塔（dsh-mission-tower）                   PR 防护塔（dsh-pr-tower）
-人类立项 + 使用体验                            已合入目标分支的 PR
-        │                                            │
-        ▼                                            ▼
-体验信号 → 自主规划 → 隔离实现                 读取合入提交 → 审查 → 修复
-        │                                            │
-        ▼                                            ▼
-独立验证 → 自动合并 → 渐进发布 → 观察           Draft 修复 PR → 其自身的受控合并
-        └──────────────┬─────────────────────────────┘
-                       ▼
-      不同的分支前缀、标题前缀与跳过标签；
-      合并权同一时刻只归一方，避免双写与循环触发。
-```
-
-两者是不同的插件与不同的状态机；任务塔面向“立项到体验”的自驱产品循环，防护塔面向已合入 PR 的事后修补。二者只共享经过验证的工程模式（持久状态、权威重读、锁 head 合并、安全工作树清理等），不共享内部代码依赖。
-
-## 查证基线
-
-本仓库文档中的判断基于 2026-12-17 的只读源码、官方文档、公开研究与第一方实践查证；外部研究来源见[可行性评估](./docs/01-feasibility.md)的“外部证据与参考”。
-
-- **DSH 源码基线**：[kw-96/deepseek-harness](https://github.com/kw-96/deepseek-harness/tree/468f585) 的 `dev` 分支提交 `468f585`，根包 `@deepseek-ai/dsh-root`，版本 `0.3.0-alpha.1`。包 README 位于 `packages/experimental/*`、`packages/goal/*`、`packages/schedule/*`、`packages/team/*`、`packages/sandbox/*`、`packages/acp/*`、`packages/sdk/*` 等目录，文档按其固定提交链接。
-- **PR 防护塔**：[kw-96/dsh-pr-tower](https://github.com/kw-96/dsh-pr-tower/tree/86c37f0)，提交 `86c37f0`，README 标注版本 `0.3.0`、面向 DSH `0.3.0-rc.2`。
-- **未动态验证**：以上为静态源码与文档查证，未在目标 DSH 版本或真实生产上运行；平台计划、GitHub 规则与 Actions 计费口径会变化，实施前必须以当时的官方文档与专用测试实例复核。
+| [可行性评估](./docs/01-feasibility.md) | 结论、DSH 真实能力与硬边界、GitHub 平台事实、外部研究证据、风险 |
+| [目标架构](./docs/02-architecture.md) | 受托自治架构、控制面/执行面/体验面、模块与角色、数据模型、配置 |
+| [路线图与验收](./docs/03-roadmap.md) | 自治范围阶梯、阶段验收、指标与一次性决策 |
+| [自治运行模型](./docs/04-self-driving-loop.md) | 人类只立项与体验的章程、八阶段闭环、体验探针、反指标游戏、学习与度量 |
+| [插件详情](./docs/DETAIL.md) | Plugin Manager 展示说明 |
 
 ## 变更记录
 
 项目文件变更记录在 [logs/](./logs/) 目录，按日期命名。
+
+## License
+
+[MIT](./LICENSE)

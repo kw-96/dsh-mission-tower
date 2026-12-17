@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "Mission Tower",
+    "label": "Mission Tower",
+    "description": "An autonomous delivery control console: humans only charter a mission and actually use the product, while the system discovers, builds, independently verifies, merges, releases, and observes within the granted authority and budget. Open “Mission Tower” in the sidebar for the overview, charter and preflight, experience signals and probe, tasks with their evidence trail, and releases with rollbacks. There are no routine task, PR, or release approval buttons—only emergency pause, resume, and stop-all controls. Every action goes through the authenticated local missiontower RPC; probe links are displayed read-only and are never stored locally.",
+    "detail": "docs/DETAIL.md"
+  },
+  "title": "Mission Tower",
+  "label": "Mission Tower",
+  "description": "An autonomous delivery control console: humans only charter a mission and experience the product, while the system discovers, builds, verifies, ships, and observes within granted authority and budget."
+}

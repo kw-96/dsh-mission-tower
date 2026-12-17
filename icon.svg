@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="Mission Tower">
+  <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="18" cy="11" r="5.4"/>
+    <path d="M12.8 17.2L9.6 26.8h16.8l-3.2-9.6"/>
+    <path d="M11.8 23h12.4"/>
+    <path d="M7 29.8h22"/>
+  </g>
+  <circle cx="18" cy="11" r="2" fill="currentColor"/>
+</svg>

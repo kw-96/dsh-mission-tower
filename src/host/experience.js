@@ -1,0 +1,185 @@
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import { timingSafeEqual } from 'node:crypto'
+import { MIME } from './analytics.js'
+import { safeMessage, truncate } from './util.js'
+
+function tokenMatches(expected, supplied) {
+  const a = Buffer.from(String(expected || ''))
+  const b = Buffer.from(String(supplied || ''))
+  return a.length === b.length && a.length > 0 && timingSafeEqual(a, b)
+}
+
+function probeSdk(missionId, token) {
+  return `(function(){'use strict';
+var cfg={missionId:${JSON.stringify(missionId)},token:${JSON.stringify(token)},ingest:'/ingest/'+encodeURIComponent(${JSON.stringify(missionId)})};
+var sid='';try{sid=sessionStorage.getItem('__mt_sid')||('s_'+Math.random().toString(36).slice(2)+Date.now().toString(36));sessionStorage.setItem('__mt_sid',sid)}catch(e){sid='s_'+Date.now().toString(36)}
+function send(type,name,value,data){try{fetch(cfg.ingest,{method:'POST',headers:{'content-type':'application/json'},keepalive:true,body:JSON.stringify({token:cfg.token,type:type,name:name,value:value,data:data||{},sessionId:sid,route:location.pathname})}).catch(function(){})}catch(e){}}
+function track(name,value,data){send('event',name,value,data)}
+function metric(name,value,data){send('metric',name,value,data)}
+function feedback(f){var d=typeof f==='string'?{sentiment:'neutral',text:f}:(f||{});send('feedback',d.sentiment||'neutral',null,{sentiment:d.sentiment||'neutral',text:String(d.text||'').slice(0,1000)});renderPanel(true)}
+function renderPanel(done){var p=document.getElementById('__mt_fb_panel');if(!p)return;if(done){p.innerHTML='<div style="padding:10px 12px;font-size:13px">已收到反馈，谢谢。</div>';setTimeout(function(){p.remove()},1800)}else{p.style.display='block';var ta=document.getElementById('__mt_fb_text');if(ta)ta.focus()}}
+function mountFeedback(){if(document.getElementById('__mt_fb_dock'))return;var dock=document.createElement('div');dock.id='__mt_fb_dock';dock.style.cssText='position:fixed;right:16px;bottom:16px;z-index:2147483000;font:13px/1.4 system-ui,-apple-system,sans-serif';dock.innerHTML='<button id="__mt_fb_btn" type="button" style="border:0;border-radius:999px;padding:8px 14px;background:#1f2937;color:#fff;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.18)">体验反馈</button><div id="__mt_fb_panel" style="display:none;margin-top:8px;width:260px;background:#fff;color:#111827;border:1px solid #e5e7eb;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.18);overflow:hidden"><div style="padding:10px 12px;font-weight:600;border-bottom:1px solid #f3f4f6">此刻用起来怎么样？</div><div style="display:flex;gap:6px;padding:10px 12px"><button type="button" data-s="positive" style="flex:1;border:1px solid #d1fae5;background:#ecfdf5;color:#047857;border-radius:8px;padding:6px;cursor:pointer">顺手</button><button type="button" data-s="negative" style="flex:1;border:1px solid #fee2e2;background:#fef2f2;color:#b91c1c;border-radius:8px;padding:6px;cursor:pointer">不顺手</button></div><div style="padding:0 12px 10px;display:flex;gap:6px"><input id="__mt_fb_text" maxlength="500" placeholder="可选：说一句感受" style="flex:1;min-width:0;border:1px solid #d1d5db;border-radius:8px;padding:6px 8px;font:inherit"><button id="__mt_fb_send" type="button" style="border:0;border-radius:8px;padding:6px 10px;background:#111827;color:#fff;cursor:pointer">发送</button></div></div>';document.body.appendChild(dock);
+dock.querySelector('#__mt_fb_btn').onclick=function(){var p=dock.querySelector('#__mt_fb_panel');p.style.display=p.style.display==='none'?'block':'none'};
+dock.querySelectorAll('[data-s]').forEach(function(b){b.onclick=function(){feedback({sentiment:b.getAttribute('data-s'),text:(dock.querySelector('#__mt_fb_text')||{}).value||''})}});
+dock.querySelector('#__mt_fb_send').onclick=function(){var ta=dock.querySelector('#__mt_fb_text');feedback({sentiment:'neutral',text:ta?ta.value:''})}}
+window.MissionTower={track:track,metric:metric,feedback:feedback,send:send};
+send('pageview',location.pathname,null,{title:document.title});
+window.addEventListener('error',function(e){send('error',(e.message||'script error').slice(0,200),null,{message:String(e.message||'').slice(0,500),source:String(e.filename||'').slice(0,300),line:e.lineno||0})});
+window.addEventListener('unhandledrejection',function(e){var m=(e.reason&&e.reason.message)||String(e.reason||'');send('error',('unhandled rejection: '+m).slice(0,200),null,{message:m.slice(0,500)})});
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mountFeedback);else mountFeedback();
+})();`
+}
+
+/**
+ * Self-hosted Experience Probe & preview surface. The probe token is write-only:
+ * it can ingest signals for one mission and nothing else.
+ */
+export class ExperienceServer {
+  constructor(service) {
+    this.service = service
+    this.config = service.config.experience
+    this.server = null
+    this.port = null
+    this.rateBuckets = new Map()
+  }
+
+  async start() {
+    if (this.server) return
+    this.server = http.createServer((req, res) => { void this.handle(req, res).catch(error => this.json(res, 500, { ok: false, error: safeMessage(error) })) })
+    await new Promise((resolve, reject) => {
+      this.server.once('error', reject)
+      this.server.listen(this.config.port, this.config.host, () => { this.port = this.server.address().port; resolve() })
+    })
+    this.server.on('error', error => { try { this.service.ctx.logger?.warn?.(`dsh-mission-tower experience server: ${safeMessage(error)}`) } catch { /* ignore */ } })
+  }
+
+  async stop() {
+    if (!this.server) return
+    await new Promise(resolve => this.server.close(() => resolve()))
+    this.server = null
+  }
+
+  baseUrl() {
+    if (this.config.publicBaseUrl) return this.config.publicBaseUrl
+    const host = this.config.host === '0.0.0.0' || this.config.host === '::' ? '127.0.0.1' : this.config.host
+    return `http://${host}:${this.port || this.config.port}`
+  }
+
+  json(res, status, body) {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store' })
+    res.end(JSON.stringify(body))
+  }
+
+  async readJson(req) {
+    return new Promise((resolve, reject) => {
+      let size = 0
+      const chunks = []
+      req.on('data', chunk => { size += chunk.length; if (size > this.config.maxBodyBytes) { reject(new Error('payload too large')); req.destroy(); return } chunks.push(chunk) })
+      req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) } catch (error) { reject(new Error('invalid JSON')) } })
+      req.on('error', reject)
+    })
+  }
+
+  async handle(req, res) {
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS' }); res.end(); return }
+    const url = new URL(req.url || '/', 'http://localhost')
+    const pathname = url.pathname
+    if (req.method === 'GET' && pathname === '/health') return this.json(res, 200, { ok: true, service: 'mission-tower-experience' })
+    const ingest = pathname.match(/^\/(?:ingest|feedback)\/([^/]+)$/)
+    if (req.method === 'POST' && ingest) return this.handleIngest(req, res, decodeURIComponent(ingest[1]), pathname.startsWith('/feedback'))
+    if (req.method === 'GET' && pathname === '/probe.js') return this.handleProbe(res, url)
+    const preview = pathname.match(/^\/preview\/([^/]+)(?:\/(.*))?$/)
+    if (req.method === 'GET' && preview) return this.handlePreview(res, decodeURIComponent(preview[1]), preview[2] || '')
+    return this.json(res, 404, { ok: false, error: 'not found' })
+  }
+
+  missionFor(missionId) {
+    return this.service.store.get('mission', missionId)
+  }
+
+  async handleIngest(req, res, missionId, isFeedback) {
+    let body
+    try { body = await this.readJson(req) } catch (error) { return this.json(res, 400, { ok: false, error: safeMessage(error) }) }
+    const mission = this.missionFor(missionId)
+    if (!mission) return this.json(res, 404, { ok: false, error: 'mission not found' })
+    if (!tokenMatches(mission.probe?.token, body.token)) return this.json(res, 401, { ok: false, error: 'invalid probe token' })
+    if (!mission.probe?.enabled) return this.json(res, 403, { ok: false, error: 'probe disabled' })
+    const now = Date.now()
+    const bucket = (this.rateBuckets.get(mission.id) || []).filter(timestamp => now - timestamp < 60000)
+    if (bucket.length >= this.config.maxSignalsPerMinute) return this.json(res, 429, { ok: false, error: 'probe rate limit exceeded' })
+    if (this.service.store.countSignals(mission.id) >= this.config.maxSignalsPerMission) return this.json(res, 429, { ok: false, error: 'probe signal quota exceeded' })
+    bucket.push(now)
+    this.rateBuckets.set(mission.id, bucket)
+    let type = body.type || (isFeedback ? 'feedback' : 'event')
+    const allowed = new Set(['pageview', 'event', 'error', 'performance', 'feedback', 'conversion', 'metric'])
+    if (!allowed.has(type)) type = 'event'
+    const data = body.data && typeof body.data === 'object' ? body.data : {}
+    if (isFeedback && !data.sentiment) type = 'feedback'
+    let cleanData = {}
+    try {
+      const serialized = JSON.stringify(data)
+      cleanData = serialized.length > 4000 ? { truncated: true, preview: serialized.slice(0, 2000) } : JSON.parse(serialized)
+    } catch { cleanData = {} }
+    const signal = {
+      type, name: truncate(String(body.name || ''), 200) || null, value: Number.isFinite(Number(body.value)) ? Number(body.value) : null,
+      sessionId: truncate(String(body.sessionId || ''), 120) || null, route: truncate(String(body.route || ''), 300) || null,
+      releaseId: this.currentReleaseId(mission), data: cleanData, createdAt: new Date().toISOString(),
+    }
+    const id = this.service.store.addSignal(mission.id, signal)
+    this.service.store.metaSet('experience:latestSignalAt', signal.createdAt)
+    return this.json(res, 200, { ok: true, id })
+  }
+
+  /** Release attribution is decided by the control plane pointer, never by the caller. */
+  currentReleaseId(mission) {
+    return this.service.releases.readPointer(mission).releaseId || null
+  }
+
+  handleProbe(res, url) {
+    const mission = this.missionFor(url.searchParams.get('id') || '')
+    if (!mission) { res.writeHead(404, { 'content-type': 'text/plain' }); res.end('mission not found'); return }
+    if (!tokenMatches(mission.probe?.token, url.searchParams.get('token'))) { res.writeHead(401, { 'content-type': 'text/plain' }); res.end('unauthorized'); return }
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' })
+    res.end(probeSdk(mission.id, mission.probe.token))
+  }
+
+  async handlePreview(res, missionId, remainder) {
+    const mission = this.missionFor(missionId)
+    if (!mission) return this.json(res, 404, { ok: false, error: 'mission not found' })
+    const release = this.service.releases.currentRelease(mission)
+    if (!release) return this.json(res, 404, { ok: false, error: 'no active experience release' })
+    const dir = this.service.releases.releaseDir(mission, release.id)
+    let rel = decodeURIComponent(remainder || '').replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!rel || rel.endsWith('/')) rel = (rel || '') + (mission.experience?.entryPath || 'index.html')
+    if (rel.split('/').includes('..')) return this.json(res, 400, { ok: false, error: 'invalid path' })
+    let realDir
+    try { realDir = fs.realpathSync(dir) } catch { return this.json(res, 404, { ok: false, error: 'release missing' }) }
+    const target = path.resolve(realDir, rel)
+    if (!target.startsWith(realDir + path.sep)) return this.json(res, 400, { ok: false, error: 'invalid path' })
+    // Reject any symlink component so a repository/build artifact cannot expose files outside the release directory.
+    let cursor = realDir
+    let safe = true
+    for (const segment of rel.split('/')) {
+      cursor = path.join(cursor, segment)
+      try { if (fs.lstatSync(cursor).isSymbolicLink()) { safe = false; break } } catch { safe = false; break }
+    }
+    if (!safe) return this.json(res, 404, { ok: false, error: 'not found' })
+    let realTarget
+    try { realTarget = fs.realpathSync(target) } catch { return this.json(res, 404, { ok: false, error: 'not found' }) }
+    if (!realTarget.startsWith(realDir + path.sep) || !fs.statSync(realTarget).isFile()) return this.json(res, 404, { ok: false, error: 'not found' })
+    const ext = path.extname(target).toLowerCase()
+    const content = fs.readFileSync(realTarget)
+    if (ext === '.html') {
+      const sdkUrl = `/probe.js?id=${encodeURIComponent(mission.id)}&token=${encodeURIComponent(mission.probe.token)}&release=${encodeURIComponent(release.id)}`
+      const injection = `<script>window.__MT_RELEASE__=${JSON.stringify(release.id)};</script><script src="${sdkUrl}"></script>`
+      const html = content.toString('utf8').replace(/<\/body>/i, injection + '</body>')
+      res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store' })
+      res.end(html.includes('__MT_RELEASE__') ? html : html + injection)
+      return
+    }
+    res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': 'no-store' })
+    res.end(content)
+  }
+}

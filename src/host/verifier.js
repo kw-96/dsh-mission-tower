@@ -1,0 +1,137 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import { matchGlob } from './policy.js'
+import { canonicalJson, sha256, truncate, TowerError } from './util.js'
+
+function scrubbedEnv(extra = {}) {
+  const out = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || key.startsWith('DSH_') || /(?:KEY|PASSWORD|SECRET|TOKEN|CREDENTIAL)/i.test(key)) continue
+    out[key] = value
+  }
+  return { ...out, CI: '1', ...extra }
+}
+
+function killProcessTree(child) {
+  if (!child || !child.pid) return
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    } else {
+      try { process.kill(-child.pid, 'SIGKILL') } catch { try { child.kill('SIGKILL') } catch { /* gone */ } }
+    }
+  } catch { /* best effort */ }
+}
+
+/** Run one acceptance command in the verification checkout with a bounded deadline. */
+export function runShellCommand(command, { cwd, timeoutMs = 60000, env } = {}) {
+  return new Promise(resolve => {
+    const started = Date.now()
+    const isWin = process.platform === 'win32'
+    const file = isWin ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh'
+    const args = isWin ? ['/d', '/s', '/c', command] : ['-c', command]
+    const child = spawn(file, args, { cwd, env: scrubbedEnv(env), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: !isWin })
+    let stdout = ''
+    let stderr = ''
+    let done = false
+    const finish = (exitCode, timedOut = false) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve({ passed: exitCode === 0 && !timedOut, exitCode, timedOut, stdout: truncate(stdout, 3000), stderr: truncate(stderr, 3000), durationMs: Date.now() - started })
+    }
+    const timer = setTimeout(() => { killProcessTree(child); finish(-1, true) }, Math.max(1000, Number(timeoutMs) || 60000))
+    child.stdout.on('data', chunk => { stdout = truncate(stdout + chunk.toString(), 12000) })
+    child.stderr.on('data', chunk => { stderr = truncate(stderr + chunk.toString(), 12000) })
+    child.on('error', error => { stderr += `\n${error.message}`; finish(-1) })
+    child.on('close', code => finish(code ?? -1))
+  })
+}
+
+/** Deterministic gates + optional fresh-context independent verifier review. */
+export class Verifier {
+  constructor(service) {
+    this.service = service
+    this.git = service.gitBroker
+  }
+
+  async verify(mission, task, change) {
+    const worktree = await this.git.createVerifyWorktree(mission, change)
+    const gates = []
+    try {
+      const criteria = Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria : []
+      let executable = 0
+      for (const [index, criterion] of criteria.entries()) {
+        const gate = await this.runCriterion(worktree, change, criterion, index)
+        if (criterion.verify) executable += 1
+        gates.push(gate)
+      }
+      for (const command of mission.verification?.commands || []) {
+        if (criteria.some(item => item.verify?.type === 'command' && item.verify.command === command)) continue
+        const result = await runShellCommand(command, { cwd: worktree, timeoutMs: 60000 })
+        gates.push({ id: `project-${gates.length}`, label: `项目验证：${command}`, passed: result.passed, detail: `${result.stdout}${result.stderr ? '\n' + result.stderr : ''}`.trim(), exitCode: result.exitCode, durationMs: result.durationMs })
+      }
+      if (executable === 0 && gates.every(gate => !gate.passed)) {
+        gates.push({ id: 'file-changed', label: '产生可交付文件改动', passed: change.files?.length > 0, detail: (change.files || []).join(', ') })
+      }
+      if (this.service.config.verifier.agentEnabled) {
+        gates.push(await this.runAgentReview(mission, task, change, worktree))
+      }
+      const passed = gates.length > 0 && gates.every(gate => gate.passed)
+      return { passed, gates, headSha: change.headSha, verifierRuntimeVersion: `deterministic-v1${this.service.config.verifier.agentEnabled ? '+agent' : ''}`, ranAt: new Date().toISOString(), evidenceHash: sha256(canonicalJson({ headSha: change.headSha, gates })) }
+    } finally {
+      await this.git.removeWorktree(mission, worktree).catch(() => {})
+    }
+  }
+
+  async runCriterion(worktree, change, criterion, index) {
+    const verify = criterion.verify
+    const base = { id: `gate-${index + 1}`, label: criterion.text || '验收条件' }
+    if (!verify) return { ...base, passed: true, detail: '文本验收项（无可执行断言，由独立审查与变更证据共同佐证）', informational: true }
+    if (verify.type === 'command') {
+      const result = await runShellCommand(verify.command, { cwd: worktree, timeoutMs: verify.timeoutMs || 60000 })
+      return { ...base, passed: result.passed, detail: `${result.stdout}${result.stderr ? '\n' + result.stderr : ''}`.trim(), exitCode: result.exitCode, durationMs: result.durationMs }
+    }
+    if (verify.type === 'fileExists') {
+      const target = path.join(worktree, String(verify.path || '').replace(/^\/+/, ''))
+      const ok = fs.existsSync(target) && fs.statSync(target).isFile()
+      return { ...base, passed: ok, detail: ok ? `文件存在：${verify.path}` : `文件缺失：${verify.path}` }
+    }
+    if (verify.type === 'fileContains') {
+      const target = path.join(worktree, String(verify.path || '').replace(/^\/+/, ''))
+      const ok = fs.existsSync(target) && fs.statSync(target).isFile() && fs.readFileSync(target, 'utf8').includes(String(verify.text || ''))
+      return { ...base, passed: ok, detail: ok ? `文件包含预期内容：${verify.path}` : `文件不满足：${verify.path}` }
+    }
+    if (verify.type === 'fileChanged') {
+      const files = change.files || []
+      const matched = verify.pathPattern ? files.filter(file => matchGlob(verify.pathPattern, file)) : files
+      const ok = matched.length >= (Number(verify.minFiles) || 1)
+      return { ...base, passed: ok, detail: ok ? `已改动：${matched.join(', ')}` : `改动不足：需要 ${verify.pathPattern || '至少一个文件'}` }
+    }
+    return { ...base, passed: false, detail: `不支持的验收断言类型：${verify.type}` }
+  }
+
+  async runAgentReview(mission, task, change, worktree) {
+    const prompt = [
+      '你是任务塔的独立 Verifier，使用新鲜上下文对抗式审查这个变更。不要修改任何文件。',
+      `任务：${task.title}\n说明：${task.description}`,
+      `验收标准：\n${(task.acceptanceCriteria || []).map(item => '- ' + item.text).join('\n')}`,
+      `确切的 head：${change.headSha}；改动文件：${(change.files || []).join(', ')}`,
+      '只有发现会阻止交付的具体问题时才判定不通过。最后只输出一个 JSON：{"passed":true|false,"summary":"..."}',
+    ].join('\n')
+    try {
+      const result = await this.service.workers.runPrompt({ worktree, prompt, timeoutMs: this.service.config.verifier.timeoutMs })
+      const text = result.text || ''
+      const match = text.match(/\{[\s\S]*\}/)
+      let parsed = null
+      if (match) { try { parsed = JSON.parse(match[0]) } catch { parsed = null } }
+      const passed = result.ok && parsed?.passed === true
+      return { id: 'independent-agent-review', label: '独立 Verifier 会话审查', passed, detail: truncate(parsed?.summary || text || '未返回可解析结论', 2000) }
+    } catch (error) {
+      return { id: 'independent-agent-review', label: '独立 Verifier 会话审查', passed: false, detail: `Verifier 运行失败：${error.message}` }
+    }
+  }
+}
+
+export { scrubbedEnv }
