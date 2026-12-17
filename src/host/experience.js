@@ -47,11 +47,22 @@ export class ExperienceServer {
 
   async start() {
     if (this.server) return
-    this.server = http.createServer((req, res) => { void this.handle(req, res).catch(error => this.json(res, 500, { ok: false, error: safeMessage(error) })) })
-    await new Promise((resolve, reject) => {
-      this.server.once('error', reject)
-      this.server.listen(this.config.port, this.config.host, () => { this.port = this.server.address().port; resolve() })
+    const listen = port => new Promise((resolve, reject) => {
+      const server = http.createServer((req, res) => { void this.handle(req, res).catch(error => this.json(res, 500, { ok: false, error: safeMessage(error) })) })
+      const onError = error => { server.removeListener('listening', onListening); reject(error) }
+      const onListening = () => { server.removeListener('error', onError); this.server = server; this.port = server.address().port; resolve() }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(port, this.config.host)
     })
+    try {
+      await listen(this.config.port)
+    } catch (error) {
+      if (error?.code === 'EADDRINUSE' && this.config.port !== 0) {
+        // Zero-config friendly: another local service may own the default port; pick a free one.
+        await listen(0)
+      } else throw error
+    }
     this.server.on('error', error => { try { this.service.ctx.logger?.warn?.(`dsh-mission-tower experience server: ${safeMessage(error)}`) } catch { /* ignore */ } })
   }
 
@@ -153,7 +164,7 @@ export class ExperienceServer {
     const dir = this.service.releases.releaseDir(mission, release.id)
     let rel = decodeURIComponent(remainder || '').replace(/\\/g, '/').replace(/^\/+/, '')
     if (!rel || rel.endsWith('/')) rel = (rel || '') + (mission.experience?.entryPath || 'index.html')
-    if (rel.split('/').includes('..')) return this.json(res, 400, { ok: false, error: 'invalid path' })
+    if (rel.split('/').some(part => part === '..' || part.startsWith('.'))) return this.json(res, 400, { ok: false, error: 'invalid path' })
     let realDir
     try { realDir = fs.realpathSync(dir) } catch { return this.json(res, 404, { ok: false, error: 'release missing' }) }
     const target = path.resolve(realDir, rel)

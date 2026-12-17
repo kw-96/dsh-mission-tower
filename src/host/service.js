@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { resolveConfig } from './config.js'
 import { openStore } from './store.js'
-import { buildMissionRecord, compileCharter } from './charter.js'
+import { buildMissionRecord, compileCharter, deriveName } from './charter.js'
 import { budgetStatus, riskAllowed, RISK_ORDER } from './policy.js'
 import { GitBroker } from './git-broker.js'
 import { WorkerManager } from './worker.js'
@@ -168,9 +168,54 @@ export class MissionTowerService {
   }
 
   async preflightInput(input) {
-    const charter = compileCharter(input, this.config)
+    await this.init()
+    const prepared = await this.ensureProjectRepo(input)
+    const charter = compileCharter(prepared, this.config)
     const mission = buildMissionRecord(charter, this.config)
     return this.runPreflight(mission)
+  }
+
+  /**
+   * Zero-config project preparation. A novice may provide only an intent:
+   * a fresh local Git project is created under stateDir/projects. An existing
+   * folder is initialized as a Git repository if needed; no GitHub setup is required.
+   */
+  async ensureProjectRepo(input) {
+    if (!input || typeof input !== 'object') return input
+    const repoObj = input.repo && typeof input.repo === 'object' ? input.repo : null
+    const provider = String(repoObj?.provider || input.repoProvider || this.config.forge.defaultProvider || 'local').toLowerCase()
+    if (provider === 'github' || repoObj?.owner || input.owner || input.repoSlug) return input
+    let repoPath = input.repoPath || (typeof input.repo === 'string' ? input.repo : '') || repoObj?.path || ''
+    const intent = input.intent || input.goal || ''
+    if (!repoPath) {
+      const slug = deriveName(intent || 'project').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'project'
+      repoPath = path.join(this.config.stateDir, 'projects', `${slug}-${Date.now().toString(36)}`)
+      fs.mkdirSync(repoPath, { recursive: true })
+    } else {
+      repoPath = path.resolve(repoPath)
+      if (fs.existsSync(repoPath) && !fs.statSync(repoPath).isDirectory()) throw new TowerError('所选路径不是文件夹', 'PROJECT_PATH_INVALID')
+      fs.mkdirSync(repoPath, { recursive: true })
+    }
+    const git = this.gitBroker
+    const hasGit = fs.existsSync(path.join(repoPath, '.git'))
+    let hasHead = false
+    if (hasGit) {
+      try { await git.run(['-C', repoPath, 'rev-parse', '--verify', 'HEAD'], { timeoutMs: 15000 }); hasHead = true } catch { hasHead = false }
+    }
+    if (!hasGit) await git.run(['init', '-b', 'main', '.'], { cwd: repoPath, timeoutMs: 30000 })
+    if (!hasHead) {
+      if (!fs.existsSync(path.join(repoPath, '.gitignore'))) fs.writeFileSync(path.join(repoPath, '.gitignore'), 'node_modules/\n.env\ndist/\nbuild/\n.scratch/\n*.log\n')
+      if (!fs.existsSync(path.join(repoPath, 'README.md'))) fs.writeFileSync(path.join(repoPath, 'README.md'), `# ${deriveName(intent || '新项目')}\n\n${intent}\n`)
+      await git.run(['-C', repoPath, 'add', '-A'], { timeoutMs: 30000 })
+      await git.run(['-C', repoPath, '-c', 'user.name=Mission Tower', '-c', 'user.email=mission-tower@local', 'commit', '--no-verify', '-m', 'chore: initial project baseline'], { timeoutMs: 30000 })
+    }
+    let defaultBranch = 'main'
+    try { defaultBranch = (await git.run(['-C', repoPath, 'symbolic-ref', '--short', 'HEAD'], { timeoutMs: 15000 })).stdout.trim() || 'main' } catch { defaultBranch = 'main' }
+    if (repoObj && repoObj.provider === 'local') {
+      return { ...input, repoPath, repo: { ...repoObj, provider: 'local', path: repoPath, defaultBranch } }
+    }
+    if (input.repo && typeof input.repo === 'object') return { ...input, repoPath, repo: { ...input.repo, provider: 'local', path: repoPath, defaultBranch } }
+    return { ...input, repoPath, repoProvider: 'local', repo: { provider: 'local', path: repoPath, defaultBranch } }
   }
 
   async runPreflight(mission) {
@@ -202,7 +247,8 @@ export class MissionTowerService {
     await this.init()
     if (!this.store) throw new TowerError('账本不可用', 'STORE_UNAVAILABLE')
     if (!this.leader) throw new TowerError('当前实例不是 leader，不能写入控制面', 'NOT_LEADER')
-    const charter = compileCharter(input, this.config)
+    const prepared = await this.ensureProjectRepo(input)
+    const charter = compileCharter(prepared, this.config)
     const mission = buildMissionRecord(charter, this.config)
     if (Number(input.releaseObservationWindowMs) > 0) mission.releaseObservationMs = Number(input.releaseObservationWindowMs)
     this.store.put('mission', mission.id, mission)

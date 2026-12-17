@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { DEFAULT_GUARDRAILS, normalizeRiskTier } from './policy.js'
 import { canonicalJson, newId, nowIso, sha256, TowerError, truncate } from './util.js'
 
@@ -9,6 +11,33 @@ function text(value, max = 8000) {
 function positiveInt(value, fallback, min = 1, max = 1_000_000) {
   const n = Math.floor(Number(value))
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+}
+
+/** Derive a short human project name from a one-sentence intent. */
+export function deriveName(intent) {
+  const first = String(intent || '').trim().split(/[。\n！!？?；;]/)[0] || ''
+  const cleaned = first
+    .replace(/^(?:帮我|请|我想要|我想|我要|想要)?(?:做|开发|创建|搭|搭建|写|实现|完善|优化|改进)(?:一个|个)?/, '')
+    .replace(/[，,].*$/, '')
+    .trim()
+  return truncate(cleaned || first || '我的新项目', 24)
+}
+
+/** Detect a sensible verification command from an existing project; empty for a brand-new project. */
+export function detectVerification(repoPath) {
+  if (!repoPath) return []
+  const root = path.resolve(repoPath)
+  try {
+    if (fs.existsSync(path.join(root, 'scripts', 'verify.mjs'))) return ['node scripts/verify.mjs']
+    const pkgFile = path.join(root, 'package.json')
+    if (fs.existsSync(pkgFile)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'))
+      if (pkg.scripts && pkg.scripts.test) return ['npm test --silent']
+      if (pkg.scripts && pkg.scripts.build) return ['npm run build --silent']
+    }
+    if (fs.existsSync(path.join(root, 'verify.mjs'))) return ['node verify.mjs']
+  } catch { /* detection is best-effort; worker can still deliver with file check */ }
+  return []
 }
 
 function normalizeRepo(input, config) {
@@ -26,10 +55,11 @@ function normalizeRepo(input, config) {
   return { provider: 'local', path: repoPath, defaultBranch }
 }
 
-function normalizeVerification(input) {
+function normalizeVerification(input, repoPath) {
   const raw = input.verification || {}
   const rawCommands = Array.isArray(raw.commands) ? raw.commands : Array.isArray(input.verifyCommands) ? input.verifyCommands : []
-  const commands = rawCommands.map(item => typeof item === 'string' ? item.trim() : text(item?.command, 2000)).filter(Boolean).slice(0, 50)
+  let commands = rawCommands.map(item => typeof item === 'string' ? item.trim() : text(item?.command, 2000)).filter(Boolean).slice(0, 50)
+  if (commands.length === 0) commands = detectVerification(repoPath)
   return { commands, buildCommand: text(raw.buildCommand || input.buildCommand, 2000), smokePath: text(raw.smokePath, 500) || '' }
 }
 
@@ -75,9 +105,12 @@ function normalizeSeedTasks(input, commands, entryPath) {
     })
   }
   if (seeds.length === 0) {
+    const staticHint = commands.length === 0 && /\.html?$/i.test(entryPath)
+      ? `\n\n请直接在当前项目中做一个可打开体验的静态单页：入口 ${entryPath}，可用原生 HTML/CSS/JS（无需安装依赖），聚焦核心使用流程并确保页面可用、文案清晰。`
+      : ''
     seeds.push({
-      title: `交付《${text(input.name, 80) || '任务'}》的首个可体验切片`,
-      description: text(input.intent, 8000) || '实现立项意图对应的首个可体验版本。',
+      title: `实现：${truncate(text(input.intent, 8000) || '首个可体验版本', 60)}`,
+      description: (text(input.intent, 8000) || '实现立项意图对应的首个可体验版本。') + staticHint,
       riskTier: 'R1', priority: 50, writeScopes: ['**'],
       acceptanceCriteria: normalizeAcceptance([], commands, entryPath),
     })
@@ -91,10 +124,10 @@ function normalizeSeedTasks(input, commands, entryPath) {
  */
 export function compileCharter(input, config) {
   if (!input || typeof input !== 'object') throw new TowerError('立项内容不能为空', 'CHARTER_INVALID')
-  const name = text(input.name, 120)
   const intent = text(input.intent || input.goal, 12000)
   if (!intent) throw new TowerError('请填写项目初心 / 意图', 'CHARTER_INTENT_REQUIRED')
-  const targetUsers = text(input.targetUsers, 2000) || '项目的直接使用者'
+  const name = text(input.name, 120) || deriveName(intent)
+  const targetUsers = text(input.targetUsers, 2000) || '使用这个项目的普通人'
   const northRaw = input.northStar && typeof input.northStar === 'object' ? input.northStar : { metric: input.northStar, label: input.northStarLabel, unit: input.northStarUnit, direction: input.northStarDirection }
   const northStar = {
     metric: text(northRaw.metric, 120) || 'core_task_success_rate',
@@ -108,7 +141,7 @@ export function compileCharter(input, config) {
     ? input.guardrails.map(item => ({ metric: text(item?.metric, 100), label: text(item?.label || item?.metric, 160), ...(Number.isFinite(Number(item?.max)) ? { max: Number(item.max) } : {}), ...(Number.isFinite(Number(item?.min)) ? { min: Number(item.min) } : {}) })).filter(item => item.metric)
     : DEFAULT_GUARDRAILS.map(item => ({ ...item }))
   const repo = normalizeRepo(input, config)
-  const verification = normalizeVerification(input)
+  const verification = normalizeVerification(input, repo.path)
   const expRaw = input.experience && typeof input.experience === 'object' ? input.experience : {}
   const entryPath = text(expRaw.entryPath, 300).replace(/^\/+/, '') || 'index.html'
   if (entryPath.includes('..')) throw new TowerError('体验入口路径不合法', 'CHARTER_EXPERIENCE_INVALID')
