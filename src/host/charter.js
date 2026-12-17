@@ -40,6 +40,17 @@ export function detectVerification(repoPath) {
   return []
 }
 
+/** Recognize a GitHub repository reference from a URL, SSH remote, or owner/repo shorthand. */
+export function parseGitHubInput(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return null
+  let match = raw.match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i)
+  if (!match) match = raw.match(/^(?:ssh:\/\/)?git@github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i)
+  if (!match && !raw.includes('\\') && !raw.startsWith('/') && !raw.includes(':')) match = raw.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/)
+  if (!match) return null
+  return { owner: match[1], repo: match[2].replace(/\.git$/i, '') }
+}
+
 function normalizeRepo(input, config) {
   const raw = input.repo && typeof input.repo === 'object' ? input.repo : { path: input.repoPath, owner: input.owner, repo: input.repoName, provider: input.repoProvider }
   const provider = String(raw.provider || config.forge.defaultProvider || 'local').toLowerCase()
@@ -63,7 +74,7 @@ function normalizeVerification(input, repoPath) {
   return { commands, buildCommand: text(raw.buildCommand || input.buildCommand, 2000), smokePath: text(raw.smokePath, 500) || '' }
 }
 
-function normalizeAcceptance(raw, commands, entryPath) {
+function normalizeAcceptance(raw, commands, entryPath, experienceType = 'static-site') {
   const list = []
   if (Array.isArray(raw)) {
     for (const item of raw) {
@@ -78,11 +89,17 @@ function normalizeAcceptance(raw, commands, entryPath) {
       list.push({ id: newId('ac'), text: `验收命令通过：${command}`, verify: { type: 'command', command, timeoutMs: 60000 } })
     }
   }
-  if (list.length === 0) list.push({ id: newId('ac'), text: `交付的体验面包含可访问入口 ${entryPath}`, verify: { type: 'fileExists', path: entryPath } })
+  if (list.length === 0) {
+    if (experienceType === 'internal' || experienceType === 'none') {
+      list.push({ id: newId('ac'), text: '产生有效的文件改动并通过现有项目验证', verify: { type: 'fileChanged', minFiles: 1 } })
+    } else {
+      list.push({ id: newId('ac'), text: `交付的体验面包含可访问入口 ${entryPath}`, verify: { type: 'fileExists', path: entryPath } })
+    }
+  }
   return list
 }
 
-function normalizeSeedTasks(input, commands, entryPath) {
+function normalizeSeedTasks(input, commands, entryPath, experienceType, existingProject) {
   const rawTasks = Array.isArray(input.seedTasks) ? input.seedTasks : []
   const seeds = []
   for (const item of rawTasks.slice(0, 20)) {
@@ -93,7 +110,7 @@ function normalizeSeedTasks(input, commands, entryPath) {
       title, description: text(item.description || item.detail, 8000) || title,
       riskTier: normalizeRiskTier(item.riskTier, 'R1'), priority: Math.round(Number(item.priority) || 50),
       writeScopes: Array.isArray(item.writeScopes) && item.writeScopes.length ? item.writeScopes.map(scope => text(scope, 300)).filter(Boolean) : ['**'],
-      acceptanceCriteria: normalizeAcceptance(item.acceptanceCriteria, commands, entryPath),
+      acceptanceCriteria: normalizeAcceptance(item.acceptanceCriteria, commands, entryPath, experienceType),
     })
   }
   const initialGoal = text(input.initialGoal, 8000)
@@ -101,18 +118,25 @@ function normalizeSeedTasks(input, commands, entryPath) {
     seeds.push({
       title: truncate(initialGoal.split(/\r?\n/)[0], 120), description: initialGoal, riskTier: 'R1', priority: 60,
       writeScopes: Array.isArray(input.writeScopes) && input.writeScopes.length ? input.writeScopes.map(scope => text(scope, 300)) : ['**'],
-      acceptanceCriteria: normalizeAcceptance(input.initialAcceptance, commands, entryPath),
+      acceptanceCriteria: normalizeAcceptance(input.initialAcceptance, commands, entryPath, experienceType),
     })
   }
   if (seeds.length === 0) {
-    const staticHint = commands.length === 0 && /\.html?$/i.test(entryPath)
-      ? `\n\n请直接在当前项目中做一个可打开体验的静态单页：入口 ${entryPath}，可用原生 HTML/CSS/JS（无需安装依赖），聚焦核心使用流程并确保页面可用、文案清晰。`
-      : ''
+    const internal = experienceType === 'internal' || experienceType === 'none'
+    let hint = ''
+    if (internal) {
+      hint = `\n\n这是已有项目的增量优化任务：请先阅读现有代码、文档与测试，沿用现有技术栈和风格，做聚焦、可验证的改进，不要重写整个项目。`
+    } else if (commands.length === 0 && /\.html?$/i.test(entryPath)) {
+      hint = existingProject
+        ? `\n\n这是已有项目：请先阅读现有页面与代码，在保留现有功能与风格的前提下做聚焦增量优化，并确保入口 ${entryPath} 可正常打开体验。`
+        : `\n\n请直接在当前项目中做一个可打开体验的静态单页：入口 ${entryPath}，可用原生 HTML/CSS/JS（无需安装依赖），聚焦核心使用流程并确保页面可用、文案清晰。`
+    }
     seeds.push({
-      title: `实现：${truncate(text(input.intent, 8000) || '首个可体验版本', 60)}`,
-      description: (text(input.intent, 8000) || '实现立项意图对应的首个可体验版本。') + staticHint,
+      title: `${existingProject ? '优化' : '实现'}：${truncate(text(input.intent, 8000) || '首个可体验版本', 60)}`,
+      description: (text(input.intent, 8000) || '实现立项意图对应的首个可体验版本。') + hint,
       riskTier: 'R1', priority: 50, writeScopes: ['**'],
-      acceptanceCriteria: normalizeAcceptance([], commands, entryPath),
+      acceptanceCriteria: normalizeAcceptance([], commands, entryPath, experienceType),
+      auto: true,
     })
   }
   return seeds.slice(0, 20)
@@ -141,12 +165,18 @@ export function compileCharter(input, config) {
     ? input.guardrails.map(item => ({ metric: text(item?.metric, 100), label: text(item?.label || item?.metric, 160), ...(Number.isFinite(Number(item?.max)) ? { max: Number(item.max) } : {}), ...(Number.isFinite(Number(item?.min)) ? { min: Number(item.min) } : {}) })).filter(item => item.metric)
     : DEFAULT_GUARDRAILS.map(item => ({ ...item }))
   const repo = normalizeRepo(input, config)
+  const existingProject = input.repoExisting !== undefined
+    ? Boolean(input.repoExisting)
+    : (repo.provider === 'github' || (repo.provider === 'local' && fs.existsSync(repo.path) && fs.readdirSync(repo.path).some(name => name !== '.git')))
+  const verificationExplicit = Boolean((Array.isArray(input.verification?.commands) && input.verification.commands.length) || (Array.isArray(input.verifyCommands) && input.verifyCommands.length))
   const verification = normalizeVerification(input, repo.path)
   const expRaw = input.experience && typeof input.experience === 'object' ? input.experience : {}
-  const entryPath = text(expRaw.entryPath, 300).replace(/^\/+/, '') || 'index.html'
+  const experienceExplicit = Boolean(text(expRaw.type, 40) || text(expRaw.entryPath, 300))
+  const expType = text(expRaw.type, 40) || (existingProject && repo.provider === 'local' && !fs.existsSync(path.join(repo.path, 'index.html')) ? 'internal' : 'static-site')
+  const entryPath = (text(expRaw.entryPath, 300).replace(/^\/+/, '')) || (expType === 'internal' || expType === 'none' ? '' : 'index.html')
   if (entryPath.includes('..')) throw new TowerError('体验入口路径不合法', 'CHARTER_EXPERIENCE_INVALID')
   const experience = {
-    type: text(expRaw.type, 40) || 'static-site', title: text(expRaw.title, 200) || name || '体验面',
+    type: expType, title: text(expRaw.title, 200) || name || '体验面',
     description: text(expRaw.description, 2000), entryPath,
   }
   const auto = input.autonomy && typeof input.autonomy === 'object' ? input.autonomy : {}
@@ -182,7 +212,8 @@ export function compileCharter(input, config) {
       '不绕过分支保护、不自批、不直推受保护分支', '不做法律签署、实名、支付账户、根凭据等 R3-禁止动作',
     ],
     repo, experience, verification, autonomy, budgets, protectedPaths,
-    seedTasks: normalizeSeedTasks(input, verification.commands, entryPath),
+    existingProject, experienceExplicit, verificationExplicit,
+    seedTasks: normalizeSeedTasks(input, verification.commands, entryPath, expType, existingProject),
     stopConditions: {
       restWhenNoReadyWork: true, pauseOnBudgetExceeded: true, pauseOnGuardrailRollback: false,
       maxConsecutiveFailures: positiveInt(input.maxConsecutiveFailures, 3, 1, 20),
@@ -201,6 +232,7 @@ export function buildMissionRecord(charter, config) {
     id, name: charter.name, status: 'draft', intent: charter.intent, targetUsers: charter.targetUsers,
     northStar: charter.northStar, guardrails: charter.guardrails, scope: charter.scope, nonGoals: charter.nonGoals,
     redlines: charter.redlines, repo: charter.repo, experience: charter.experience, verification: charter.verification,
+    existingProject: Boolean(charter.existingProject), experienceExplicit: Boolean(charter.experienceExplicit), verificationExplicit: Boolean(charter.verificationExplicit),
     provenance: { repo: charter.repo, experience: charter.experience, verification: charter.verification, autonomy: charter.autonomy },
     autonomy: { ...charter.autonomy, currentAllowance: { riskTier: charter.autonomy.initialRiskTier, exposurePercent: 100, rampSuccesses: 0 } },
     budgets: charter.budgets, protectedPaths: charter.protectedPaths, seedTasks: charter.seedTasks,

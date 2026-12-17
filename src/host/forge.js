@@ -40,6 +40,14 @@ export class LocalForge {
     if (change.prState && change.prState !== 'open') throw new TowerError('变更请求不是打开状态', 'MERGE_NOT_OPEN')
     if (expectedHeadSha !== change.headSha) throw new TowerError('head 已变化，拒绝合并', 'MERGE_STALE')
     const result = await this.service.gitBroker.mergeLocal(this.mission, change)
+    try {
+      const localSync = await this.service.gitBroker.syncLocalSource(this.mission, result.sha, change.baseRef)
+      result.localSync = localSync
+      this.service.event(this.mission.id, localSync.synced ? 'workspace/synced' : 'workspace/sync_skipped', { ...localSync, taskId: change.taskId, changeId: change.id })
+    } catch (error) {
+      result.localSync = { synced: false, reason: safeMessage(error) }
+      this.service.event(this.mission.id, 'workspace/sync_skipped', { ...result.localSync, taskId: change.taskId, changeId: change.id })
+    }
     return result
   }
 
@@ -132,8 +140,9 @@ export class GitHubForge {
   }
 }
 
-export function resolveGitHubToken(service) {
+export async function resolveGitHubToken(service) {
   const cfg = service.config.forge.github
+  if (typeof service.resolveGitHubToken === 'function') return service.resolveGitHubToken(cfg.tokenEnv, cfg.credentialRef)
   return service.resolveSecret(cfg.tokenEnv, cfg.credentialRef)
 }
 

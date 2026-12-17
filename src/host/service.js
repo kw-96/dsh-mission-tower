@@ -1,8 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
 import { resolveConfig } from './config.js'
 import { openStore } from './store.js'
-import { buildMissionRecord, compileCharter, deriveName } from './charter.js'
+import { buildMissionRecord, compileCharter, deriveName, parseGitHubInput } from './charter.js'
 import { budgetStatus, riskAllowed, RISK_ORDER } from './policy.js'
 import { GitBroker } from './git-broker.js'
 import { WorkerManager } from './worker.js'
@@ -12,6 +13,7 @@ import { ExperienceAnalytics } from './analytics.js'
 import { ExperienceServer } from './experience.js'
 import { StrategyEngine } from './strategy.js'
 import { createForge } from './forge.js'
+import { GitHubClient } from './github.js'
 import { demoCharterInput, prepareDemoRepo } from './demo.js'
 import { nowIso, newId, safeMessage, shortHash, TowerError, truncate } from './util.js'
 
@@ -53,7 +55,7 @@ export class MissionTowerService {
     // read the same owner string and wrongly pass the leader lease check.
     this.instanceId = newId('host')
     this.gitBroker = new GitBroker({ config: this.config, stateDir: this.config.stateDir })
-    this.gitBroker.tokenResolver = (envName, refName) => this.resolveSecret(envName, refName)
+    this.gitBroker.tokenResolver = (envName, refName) => this.resolveGitHubToken(envName, refName)
     this.workers = new WorkerManager(this)
     this.verifier = new Verifier(this)
     this.releases = new ReleaseController(this)
@@ -143,6 +145,20 @@ export class MissionTowerService {
     return ''
   }
 
+  /** GitHub token resolution: env / DSH credentials first, then the local gh CLI login if available. */
+  async resolveGitHubToken(envName = this.config.forge.github.tokenEnv, credentialRef = this.config.forge.github.credentialRef) {
+    const configured = await this.resolveSecret(envName, credentialRef)
+    if (configured) return configured
+    try {
+      const stdout = await new Promise((resolve, reject) => {
+        execFile('gh', ['auth', 'token'], { timeout: 15000, windowsHide: true, maxBuffer: 10000 }, (error, out) => error ? reject(error) : resolve(String(out || '')))
+      })
+      const token = stdout.trim()
+      if (token) return token
+    } catch { /* gh absent or not logged in; caller reports a friendly setup hint */ }
+    return ''
+  }
+
   externalStopActive() {
     try {
       const text = fs.readFileSync(this.config.externalStopFile, 'utf8').trim()
@@ -183,11 +199,32 @@ export class MissionTowerService {
   async ensureProjectRepo(input) {
     if (!input || typeof input !== 'object') return input
     const repoObj = input.repo && typeof input.repo === 'object' ? input.repo : null
-    const provider = String(repoObj?.provider || input.repoProvider || this.config.forge.defaultProvider || 'local').toLowerCase()
-    if (provider === 'github' || repoObj?.owner || input.owner || input.repoSlug) return input
-    let repoPath = input.repoPath || (typeof input.repo === 'string' ? input.repo : '') || repoObj?.path || ''
     const intent = input.intent || input.goal || ''
-    if (!repoPath) {
+    const rawSource = String(input.repoPath || (typeof input.repo === 'string' ? input.repo : '') || input.project || input.repoUrl || repoObj?.url || repoObj?.path || '').trim()
+    const githubRef = parseGitHubInput(rawSource)
+    if (githubRef) {
+      const cfg = this.config.forge.github
+      const token = await this.resolveGitHubToken(cfg.tokenEnv, cfg.credentialRef)
+      if (!token) throw new TowerError('GitHub 仓库需要授权：请先在本机运行 gh auth login，或在 DSH 凭据中配置 MISSION_TOWER_GITHUB_TOKEN', 'GITHUB_AUTH_REQUIRED')
+      let info
+      try {
+        info = await new GitHubClient({ apiBaseUrl: cfg.apiBaseUrl, token }).getRepo(githubRef.owner, githubRef.repo)
+      } catch (error) {
+        throw new TowerError(`无法访问 GitHub 仓库 ${githubRef.owner}/${githubRef.repo}：${safeMessage(error)}`, 'GITHUB_REPO_UNAVAILABLE')
+      }
+      const slug = `${githubRef.owner}/${githubRef.repo}`
+      return { ...input, repoPath: '', repoExisting: true, repoProvider: 'github', repo: { provider: 'github', owner: githubRef.owner, repo: githubRef.repo, slug, defaultBranch: info.defaultBranch || repoObj?.defaultBranch || 'main' } }
+    }
+    const provider = String(repoObj?.provider || input.repoProvider || this.config.forge.defaultProvider || 'local').toLowerCase()
+    if (provider === 'github' && (repoObj?.owner || input.owner || input.repoSlug)) {
+      const slug = repoObj?.slug || (repoObj?.owner && repoObj?.repo ? `${repoObj.owner}/${repoObj.repo}` : input.repoSlug)
+      const [owner, repo] = String(slug || '').split('/')
+      if (!owner || !repo) throw new TowerError('GitHub 仓库需要 owner/repo 形式', 'CHARTER_REPO_INVALID')
+      return { ...input, repoExisting: true, repoProvider: 'github', repo: { provider: 'github', owner, repo, slug: `${owner}/${repo}`, defaultBranch: repoObj?.defaultBranch || 'main' } }
+    }
+    let repoPath = rawSource
+    const autoNew = !repoPath
+    if (autoNew) {
       const slug = deriveName(intent || 'project').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'project'
       repoPath = path.join(this.config.stateDir, 'projects', `${slug}-${Date.now().toString(36)}`)
       fs.mkdirSync(repoPath, { recursive: true })
@@ -203,19 +240,30 @@ export class MissionTowerService {
       try { await git.run(['-C', repoPath, 'rev-parse', '--verify', 'HEAD'], { timeoutMs: 15000 }); hasHead = true } catch { hasHead = false }
     }
     if (!hasGit) await git.run(['init', '-b', 'main', '.'], { cwd: repoPath, timeoutMs: 30000 })
+    // Keep dependency caches and local secrets out of baseline commits without adding files to user projects.
+    try {
+      const excludeFile = path.join(repoPath, '.git', 'info', 'exclude')
+      if (fs.existsSync(path.dirname(excludeFile))) {
+        const currentExclude = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : ''
+        const additions = ['node_modules/', '.env', '.env.*', '.scratch/'].filter(pattern => !currentExclude.split(/\r?\n/).includes(pattern))
+        if (additions.length) fs.appendFileSync(excludeFile, (currentExclude && !currentExclude.endsWith('\n') ? '\n' : '') + additions.join('\n') + '\n')
+      }
+    } catch { /* best effort */ }
     if (!hasHead) {
-      if (!fs.existsSync(path.join(repoPath, '.gitignore'))) fs.writeFileSync(path.join(repoPath, '.gitignore'), 'node_modules/\n.env\ndist/\nbuild/\n.scratch/\n*.log\n')
-      if (!fs.existsSync(path.join(repoPath, 'README.md'))) fs.writeFileSync(path.join(repoPath, 'README.md'), `# ${deriveName(intent || '新项目')}\n\n${intent}\n`)
+      if (autoNew) {
+        if (!fs.existsSync(path.join(repoPath, '.gitignore'))) fs.writeFileSync(path.join(repoPath, '.gitignore'), 'node_modules/\n.env\ndist/\nbuild/\n.scratch/\n*.log\n')
+        if (!fs.existsSync(path.join(repoPath, 'README.md'))) fs.writeFileSync(path.join(repoPath, 'README.md'), `# ${deriveName(intent || '新项目')}\n\n${intent}\n`)
+      }
       await git.run(['-C', repoPath, 'add', '-A'], { timeoutMs: 30000 })
-      await git.run(['-C', repoPath, '-c', 'user.name=Mission Tower', '-c', 'user.email=mission-tower@local', 'commit', '--no-verify', '-m', 'chore: initial project baseline'], { timeoutMs: 30000 })
+      await git.run(['-C', repoPath, '-c', 'user.name=Mission Tower', '-c', 'user.email=mission-tower@local', 'commit', '--allow-empty', '--no-verify', '-m', 'chore: initial project baseline'], { timeoutMs: 30000 })
     }
     let defaultBranch = 'main'
     try { defaultBranch = (await git.run(['-C', repoPath, 'symbolic-ref', '--short', 'HEAD'], { timeoutMs: 15000 })).stdout.trim() || 'main' } catch { defaultBranch = 'main' }
     if (repoObj && repoObj.provider === 'local') {
-      return { ...input, repoPath, repo: { ...repoObj, provider: 'local', path: repoPath, defaultBranch } }
+      return { ...input, repoPath, repoExisting: !autoNew, repo: { ...repoObj, provider: 'local', path: repoPath, defaultBranch } }
     }
-    if (input.repo && typeof input.repo === 'object') return { ...input, repoPath, repo: { ...input.repo, provider: 'local', path: repoPath, defaultBranch } }
-    return { ...input, repoPath, repoProvider: 'local', repo: { provider: 'local', path: repoPath, defaultBranch } }
+    if (input.repo && typeof input.repo === 'object') return { ...input, repoPath, repoExisting: !autoNew, repo: { ...input.repo, provider: 'local', path: repoPath, defaultBranch } }
+    return { ...input, repoPath, repoExisting: !autoNew, repoProvider: 'local', repo: { provider: 'local', path: repoPath, defaultBranch } }
   }
 
   async runPreflight(mission) {
@@ -285,11 +333,64 @@ export class MissionTowerService {
         mission = this.store.update('mission', id, current => ({ ...current, status: 'needs_setup', preflight: { ...preflight, ready: false, checks: preflight.checks.map(c => c.id === 'forge' ? { ...c, status: 'fail', detail } : c) } }))
         return { mission, checks: mission.preflight.checks, ready: false }
       }
+      mission = await this.inspectPreparedRepo(mission)
       mission = this.store.get('mission', id)
       this.event(id, 'mission/launched', { name: mission.name, autonomy: mission.autonomy, budgets: mission.budgets })
       if (this.config.autoTick) this.schedule(50)
     }
     return { mission, checks: mission.preflight.checks, ready: preflight.ready }
+  }
+
+  /**
+   * Inspect the prepared repository baseline to adapt a mission to an existing
+   * codebase: browser-static experience if index.html exists, otherwise internal
+   * verification-only mode; detect existing tests from scripts/verify.mjs or package.json.
+   */
+  async inspectPreparedRepo(mission) {
+    if (!mission.existingProject) return mission
+    const branch = mission.repo.defaultBranch || 'main'
+    let sha, rootEntries
+    try {
+      sha = await this.gitBroker.baseSha(mission)
+      const listing = await this.gitBroker.run(['-C', this.gitBroker.mirrorPath(mission), 'ls-tree', '--name-only', `refs/heads/${branch}`], { timeoutMs: 30000 })
+      rootEntries = listing.stdout.split(/\r?\n/).map(item => item.trim()).filter(Boolean)
+    } catch { return mission }
+    let nextExperience = mission.experience
+    if (!mission.experienceExplicit) {
+      const hasIndex = rootEntries.includes('index.html')
+      nextExperience = { ...mission.experience, type: hasIndex ? 'static-site' : 'internal', entryPath: hasIndex ? 'index.html' : '' }
+    }
+    let nextVerification = mission.verification
+    if (!mission.verificationExplicit && (!nextVerification.commands || nextVerification.commands.length === 0)) {
+      let commands = []
+      try { await this.gitBroker.readFileAt(mission, sha, 'scripts/verify.mjs'); commands = ['node scripts/verify.mjs'] } catch { /* not present */ }
+      if (commands.length === 0) {
+        try {
+          const pkg = JSON.parse(await this.gitBroker.readFileAt(mission, sha, 'package.json'))
+          if (pkg?.scripts?.test) commands = ['npm test --silent']
+          else if (pkg?.scripts?.build) commands = ['npm run build --silent']
+        } catch { /* no package.json or no scripts */ }
+      }
+      if (commands.length) nextVerification = { ...nextVerification, commands }
+    }
+    const experienceType = nextExperience.type || 'static-site'
+    const entryPath = nextExperience.entryPath || 'index.html'
+    const commands = nextVerification.commands || []
+    const seeds = (mission.seedTasks || []).map(seed => {
+      if (!seed.auto) return seed
+      const acceptance = []
+      for (const command of commands) acceptance.push({ id: newId('ac'), text: `验收命令通过：${command}`, verify: { type: 'command', command, timeoutMs: 60000 } })
+      if (acceptance.length === 0) {
+        if (experienceType === 'internal' || experienceType === 'none') acceptance.push({ id: newId('ac'), text: '产生有效的文件改动并通过现有项目验证', verify: { type: 'fileChanged', minFiles: 1 } })
+        else acceptance.push({ id: newId('ac'), text: `交付的体验面包含可访问入口 ${entryPath}`, verify: { type: 'fileExists', path: entryPath } })
+      }
+      return { ...seed, title: `优化：${truncate(mission.intent, 60)}`, acceptanceCriteria: acceptance }
+    })
+    const changed = JSON.stringify(nextExperience) !== JSON.stringify(mission.experience) || JSON.stringify(nextVerification) !== JSON.stringify(mission.verification) || JSON.stringify(seeds) !== JSON.stringify(mission.seedTasks)
+    if (!changed) return mission
+    const updated = this.store.update('mission', mission.id, current => ({ ...current, experience: nextExperience, verification: nextVerification, seedTasks: seeds, charterHash: current.charterHash }))
+    this.event(mission.id, 'repo/inspected', { existingProject: true, experienceType, verificationCommands: commands })
+    return updated
   }
 
   async createDemoMission() {
@@ -565,6 +666,7 @@ export class MissionTowerService {
       const wt = await this.gitBroker.createWorktree(mission, task, attempt.id)
       worktree = wt.worktreePath
       const currentAttempt = this.store.update('attempt', attempt.id, att => ({ ...att, worktree: wt.worktreePath, branch: wt.branch, baseSha: wt.baseSha }))
+      await this.gitBroker.prepareNodeDependencies(mission, worktree)
       this.ensureActive(task, '启动 Worker')
       const signal = this.attemptControllers.get(task.id)?.signal
       const result = await this.workers.runAttempt({ mission, task, worktree, attempt: currentAttempt, onLog: () => {}, signal })
@@ -712,6 +814,12 @@ export class MissionTowerService {
     const mission = this.store.get('mission', task.missionId)
     const change = this.store.get('change', task.changeId)
     if (!mission || !change) return
+    if (mission.experience?.type === 'internal' || mission.experience?.type === 'none') {
+      this.ensureActive(task, '完成内部项目交付')
+      const updated = this.store.update('task', task.id, current => ({ ...current, state: 'closed', outcome: 'delivered_internal', closedAt: nowIso() }))
+      this.event(mission.id, 'task/closed', { taskId: task.id, outcome: 'delivered_internal', internal: true })
+      return updated
+    }
     if (task.riskTier === 'R0') {
       this.ensureActive(task, '关闭内部交付任务')
       const updated = this.store.update('task', task.id, current => ({ ...current, state: 'closed', outcome: 'delivered_internal', closedAt: nowIso() }))
@@ -799,6 +907,38 @@ export class MissionTowerService {
     this.event(mission.id, 'autonomy/downgraded', { riskTier: nextTier, exposurePercent: next.exposurePercent, reason: truncate(reason, 400) })
   }
 
+  /** Read DSH's own workspace registry (read-only) so users can pick an existing project with one click. */
+  listWorkspaces() {
+    const out = []
+    try {
+      const registry = (typeof this.ctx?.get === 'function' ? this.ctx.get('workspaceRegistry') : null) || this.ctx?.workspaceRegistry
+      if (!registry || typeof registry.list !== 'function') return out
+      const seen = new Set()
+      for (const workspace of registry.list() || []) {
+        const workspacePath = String(workspace?.path || '')
+        if (!workspacePath || seen.has(workspacePath)) continue
+        seen.add(workspacePath)
+        const exists = fs.existsSync(workspacePath)
+        const gitDir = path.join(workspacePath, '.git')
+        const isGit = fs.existsSync(gitDir)
+        let github = null
+        try {
+          if (isGit && fs.statSync(gitDir).isDirectory()) {
+            const configFile = path.join(gitDir, 'config')
+            const configText = fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : ''
+            const match = configText.match(/url\s*=\s*[^\n]*github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\s|$)/)
+            if (match) github = `${match[1]}/${match[2]}`
+          }
+        } catch { /* git metadata is optional */ }
+        out.push({
+          id: String(workspace.id || workspacePath), title: String(workspace.title || path.basename(workspacePath)), path: workspacePath,
+          exists, isGit, github, hasIndexHtml: exists && fs.existsSync(path.join(workspacePath, 'index.html')),
+        })
+      }
+    } catch { /* workspace registry is optional */ }
+    return out
+  }
+
   async getSnapshot(payload = {}) {
     const missions = this.store.list('mission')
     const selectedId = payload.missionId || this.store.metaGet('ui:selectedMission') || missions[missions.length - 1]?.id || null
@@ -825,6 +965,7 @@ export class MissionTowerService {
         experienceBaseUrl: baseUrl, experienceError: !this.experience && this.runtime.lastError ? this.runtime.lastError : null,
       },
       missions: missions.map(m => this.withMetrics(m)),
+      workspaces: this.listWorkspaces(),
       selectedMissionId: missionId, mission,
       tasks: missionId ? this.store.list('task', { missionId }).slice(-100).reverse() : [],
       findings: missionId ? this.store.list('finding', { missionId }).slice(-100).reverse() : [],
