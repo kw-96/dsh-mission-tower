@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="mt-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#17304A"/>
+      <stop offset="1" stop-color="#0C1727"/>
+    </linearGradient>
+    <linearGradient id="mt-teal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#56D2B3"/>
+      <stop offset="1" stop-color="#2E9C86"/>
+    </linearGradient>
+    <linearGradient id="mt-amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F8C676"/>
+      <stop offset="1" stop-color="#E6A04B"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="488" height="488" rx="116" fill="url(#mt-bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="106" fill="none" stroke="#29415F" stroke-width="3"/>
+  <circle cx="390" cy="126" r="20" fill="#F3C06E"/>
+  <circle cx="113" cy="184" r="10" fill="#56D2B3"/>
+  <circle cx="398" cy="212" r="7" fill="#F5ECDD" opacity=".75"/>
+  <rect x="112" y="422" width="288" height="16" rx="8" fill="#243A52"/>
+  <rect x="140" y="318" width="232" height="104" rx="34" fill="url(#mt-teal)"/>
+  <rect x="174" y="228" width="164" height="90" rx="32" fill="#F5ECDD"/>
+  <rect x="208" y="138" width="96" height="90" rx="30" fill="url(#mt-amber)"/>
+  <path d="M205 370 l 24 24 l 44 -50" fill="none" stroke="#10253A" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="215" y="258" width="82" height="14" rx="7" fill="#1B334B"/>
+  <rect x="215" y="281" width="52" height="14" rx="7" fill="#A9B9C8"/>
+  <circle cx="256" cy="183" r="14" fill="#17304A"/>
+  <path d="M256 118 C 282 102 312 108 326 124" fill="none" stroke="#17304A" stroke-width="11" stroke-linecap="round"/>
+</svg>

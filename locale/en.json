@@ -2,8 +2,8 @@
   "meta": {
     "title": "Mission Tower",
     "label": "Mission Tower",
-    "description": "Autonomous iteration for existing GitHub repos, local DSH workspaces and projects. Describe one improvement; it implements, verifies, merges and syncs it.",
-    "detail": "docs/DETAIL.en.md"
+    "description": "Mission Tower adds a 任务塔 tab to the DSH sidebar. Describe one improvement for an existing GitHub repository, DSH workspace, or local project; it implements the change in a managed worktree, verifies it with the project's existing tests or build, merges it, and fast-forwards a clean local workspace back to the result. Leave the project empty to create a small static product from one sentence. Static experiences are served by a localhost preview service with a lightweight feedback probe; at least one real signal is required before an improvement counts as validated, and guardrail violations roll back. GitHub writes need gh login or MISSION_TOWER_GITHUB_TOKEN. Isolation is same-user, not an OS sandbox. Turning the plugin off stops scheduling and preview servers; ledgers and project changes remain.",
+    "detail": "docs/DETAIL.md"
   },
   "title": "Mission Tower",
   "label": "Mission Tower",

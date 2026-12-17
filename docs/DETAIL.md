@@ -1,8 +1,1 @@
-# 任务塔
-
-对已有 GitHub 仓库、DSH 工作区或本地项目，说一句想优化什么，任务塔自动实现、验证、合并并同步回项目。
-
-- 自动发现 DSH 工作区，一键选择；也可粘贴 GitHub 仓库链接或本地路径。
-- 自动识别验证方式；本地工作区合并后自动快进更新；GitHub 走 PR、Check、合并。
-- 有 `index.html` 的项目提供体验页与真实反馈闭环；代码/文档项目直接测试验证。
-- 留空项目也可一句话新建。零配置，开箱即用。
+![Mission Tower: a one-line goal becomes a verified, previewed change](preview.svg)
