@@ -13,8 +13,6 @@ HOME_DIR="$ROOT/home"
 PROFILE="$HOME_DIR/profiles/web"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP="$ROOT/backups/mission-tower-$STAMP"
-EXPERIENCE_PORT="${MT_EXPERIENCE_PORT:-19393}"
-OBSERVATION_MS="${MT_OBSERVATION_MS:-5000}"
 
 log() { printf '[mission-tower-deploy] %s\n' "$*"; }
 die() { printf '[mission-tower-deploy] error: %s\n' "$*" >&2; exit 1; }
@@ -59,29 +57,22 @@ log "已同步最新插件副本到 $INSTALLED"
   if (!bundles.includes("dsh-mission-tower")) { bundles.push("dsh-mission-tower"); fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n"); console.log("added dsh-mission-tower bundle"); }
 ' "$PROFILE/package.json"
 
-# Append (or refresh) a marked config block in the profile patch layer. The block
-# is removed and rewritten inside markers so workhub/user settings stay untouched.
+# Zero-config: Mission Tower auto-detects Node/DSH, stateDir, Worker home and a free
+# loopback probe port. Remove the old marked config block from previous deployments
+# so nothing needs manual YAML; unrelated profile settings stay untouched.
 "$NODE" -e '
   const fs = require("node:fs");
-  const root = process.argv[1], pluginSrc = process.argv[2], port = Number(process.argv[3]), obs = Number(process.argv[4]);
+  const root = process.argv[1];
   const file = root + "/home/profiles/web/cordis.patch.yml";
-  let text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "[]\n";
+  if (!fs.existsSync(file)) process.exit(0);
+  let text = fs.readFileSync(file, "utf8");
   const start = "# >>> dsh-mission-tower test config >>>", end = "# <<< dsh-mission-tower test config <<<";
-  text = text.replace(new RegExp("\\n?" + start.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&") + "[\\s\\S]*?" + end.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&") + "\\n?", "g"), "\n").trimEnd();
-  if (text.trim() === "[]") text = "";
-  const cfg = {
-    stateDir: root + "/home/mission-tower",
-    autoTick: true,
-    tickIntervalMs: 1500,
-    worker: { adapter: "acp", isolation: "same-user", nodePath: root + "/node/bin/node", dshBin: root + "/app/node_modules/@deepseek-ai/dsh/lib/bin.js", dshHome: root + "/home/mission-tower/worker-home", timeoutMs: 180000, startupTimeoutMs: 30000 },
-    forge: { defaultProvider: "local" },
-    experience: { host: "127.0.0.1", port },
-    release: { observationWindowMs: obs, rollbackOnGuardrail: true },
-  };
-  text += "\n" + start + "\n- id: dsh-mission-tower\n  name: dsh-mission-tower\n  config:\n" + Object.entries(cfg).map(([k, v]) => "    " + k + ": " + JSON.stringify(v)).join("\n") + "\n" + end + "\n";
-  fs.writeFileSync(file, text);
-  console.log("profile config updated: dsh-mission-tower");
-' "$ROOT" "$PLUGIN_SRC" "$EXPERIENCE_PORT" "$OBSERVATION_MS"
+  const escapedStart = start.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedEnd = end.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const next = text.replace(new RegExp("\\n?" + escapedStart + "[\\s\\S]*?" + escapedEnd + "\\n?", "g"), "\n").trimEnd() + "\n";
+  if (next !== text) { fs.writeFileSync(file, next.trim() ? next : "[]\n"); console.log("zero-config: removed old mission-tower config block"); }
+' "$ROOT"
+log "零配置模式：无需手写 Mission Tower YAML，自动检测 DSH/Node/目录与可用探针端口"
 
 RC_SCRIPT=""
 for candidate in "$ROOT/install-dsh-rc.sh" "$HOME/install-dsh-rc.sh" "$(dirname "$ROOT")/install-dsh-rc.sh"; do

@@ -27,7 +27,7 @@ export function resolveConfig(raw = {}) {
     dshHome,
     tickIntervalMs: Number(raw.tickIntervalMs) > 0 ? Number(raw.tickIntervalMs) : 1500,
     autoTick: raw.autoTick !== false,
-    observationWindowMs: Number(raw.observationWindowMs) > 0 ? Number(raw.observationWindowMs) : 30000,
+    observationWindowMs: Number(raw.observationWindowMs) > 0 ? Number(raw.observationWindowMs) : 8000,
     externalStopFile: path.resolve(raw.externalStopFile || path.join(path.dirname(stateDir), 'MISSION_TOWER_STOP')),
     worker: {
       adapter: worker.adapter || 'acp',
@@ -62,7 +62,7 @@ export function resolveConfig(raw = {}) {
     release: {
       root: path.resolve(release.root || path.join(stateDir, 'experience')),
       buildTimeoutMs: Number(release.buildTimeoutMs) > 0 ? Number(release.buildTimeoutMs) : 120000,
-      observationWindowMs: Number(release.observationWindowMs) > 0 ? Number(release.observationWindowMs) : 30000,
+      observationWindowMs: Number(release.observationWindowMs) > 0 ? Number(release.observationWindowMs) : 8000,
       rollbackOnGuardrail: release.rollbackOnGuardrail !== false,
       smokeCommand: release.smokeCommand || '',
     },

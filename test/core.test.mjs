@@ -357,3 +357,60 @@ test('账本可生成一致性备份快照', async () => {
     assert.ok(backup.file.startsWith(path.join(service.config.stateDir, 'backups')))
   } finally { await service.stop() }
 })
+
+test('一句话立项：零配置自动新建项目、自动生成章程并完成发布闭环', async () => {
+  const runtime = {
+    available: () => ({ ok: true, detail: 'greenfield fixture' }),
+    async runAttempt({ worktree }) {
+      fs.writeFileSync(path.join(worktree, 'index.html'), '<!doctype html><html><body><h1>今日专注</h1><p>还剩 2 件事要做</p></body></html>')
+      return { ok: true, text: '已创建可体验页面', stopReason: 'end_turn', logs: [], usage: { tokens: 30 } }
+    },
+  }
+  const { service } = await createService({ runtime })
+  try {
+    const created = await service.createMission({ intent: '做一个记录每日专注事项的小工具，打开就能看到还剩几件事没做。' }, { launch: true })
+    assert.equal(created.ready, true)
+    assert.match(created.mission.name, /记录每日专注|小工具/)
+    assert.equal(created.mission.repo.provider, 'local')
+    assert.ok(fs.existsSync(path.join(created.mission.repo.path, '.git')))
+    assert.equal(created.mission.experience.entryPath, 'index.html')
+    assert.equal(created.mission.autonomy.maxRiskTier, 'R1')
+    const snap = await waitFor(service, s => s.tasks[0]?.state === 'closed', 15000)
+    assert.equal(snap.tasks[0].outcome, 'adopted')
+    assert.equal(snap.releases.length, 1)
+    assert.equal(snap.releases[0].verdict, 'adopted')
+    assert.match(snap.config.experienceUrl, new RegExp(`/preview/${snap.mission.id}/`))
+  } finally { await service.stop() }
+})
+
+test('一句话立项：已有普通文件夹自动初始化 Git 并识别验证命令', async () => {
+  const { service } = await createService()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mission-tower-existing-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'README.md'), '# 已有项目\n')
+    fs.writeFileSync(path.join(dir, 'scripts', 'verify.mjs'), "import assert from 'node:assert'; assert.ok(true); console.log('ok')\n")
+    const created = await service.createMission({ intent: '完善这个已有项目并让它更好用', repoPath: dir }, { launch: false })
+    assert.equal(created.ready, true)
+    assert.equal(created.mission.repo.path, path.resolve(dir))
+    assert.ok(fs.existsSync(path.join(dir, '.git')))
+    assert.deepEqual(created.mission.verification.commands, ['node scripts/verify.mjs'])
+    assert.ok(fs.existsSync(path.join(dir, '.gitignore')))
+  } finally { await service.stop() }
+})
+
+test('零配置探针端口被占用时自动改用可用端口', async () => {
+  const blocker = http.createServer((req, res) => res.end('busy'))
+  await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve))
+  const busyPort = blocker.address().port
+  const { service } = await createService({ config: { experience: { host: '127.0.0.1', port: busyPort } } })
+  try {
+    assert.ok(service.experience.port > 0)
+    assert.notEqual(service.experience.port, busyPort)
+    const health = await request(service.experience.baseUrl() + '/health')
+    assert.equal(health.status, 200)
+  } finally {
+    await service.stop()
+    await new Promise(resolve => blocker.close(resolve))
+  }
+})
