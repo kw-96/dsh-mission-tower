@@ -22,12 +22,37 @@ die() { printf '[mission-tower-deploy] error: %s\n' "$*" >&2; exit 1; }
 [ -f "$DSH_BIN" ] || die "找不到隔离 DSH：$DSH_BIN"
 [ -d "$PROFILE" ] || die "找不到隔离 web profile：$PROFILE（拒绝操作桌面实例）"
 
+mkdir -p "$ROOT/logs"
 mkdir -p "$BACKUP"
 for f in package.json pnpm-lock.yaml cordis.patch.yml cordis.yml; do
   [ -f "$PROFILE/$f" ] && cp -p "$PROFILE/$f" "$BACKUP/profile-$f"
 done
 [ -f "$HOME_DIR/cordis.patch.yml" ] && cp -p "$HOME_DIR/cordis.patch.yml" "$BACKUP/home-cordis.patch.yml" || true
 log "已备份 profile 配置到 $BACKUP"
+INSTALLED="$PROFILE/node_modules/dsh-mission-tower"
+if [ -d "$INSTALLED" ]; then cp -a "$INSTALLED" "$BACKUP/installed"; fi
+
+restore_on_error() {
+  code=$?
+  if [ "$code" -ne 0 ] && [ "${RESTORE_ACTIVE:-0}" = "1" ]; then
+    RESTORE_ACTIVE=0
+    log "部署失败，正在恢复备份并重启旧版本"
+    for f in package.json pnpm-lock.yaml cordis.patch.yml cordis.yml; do
+      if [ -f "$BACKUP/profile-$f" ]; then cp -p "$BACKUP/profile-$f" "$PROFILE/$f" || true; fi
+    done
+    if [ -d "$BACKUP/installed" ]; then rm -rf "$INSTALLED" && cp -a "$BACKUP/installed" "$INSTALLED"; fi
+    find_rc=""
+    for candidate in "$ROOT/install-dsh-rc.sh" "$HOME/install-dsh-rc.sh" "$(dirname "$ROOT")/install-dsh-rc.sh"; do
+      if [ -x "$candidate" ]; then find_rc="$candidate"; break; fi
+    done
+    if [ -n "$find_rc" ]; then
+      DSH_HOME="$HOME_DIR" PATH="$ROOT/node/bin:$ROOT/tools/node_modules/.bin:$PATH" DSH_VERSION="$("$NODE" -e "process.stdout.write(require('$ROOT/app/node_modules/@deepseek-ai/dsh/package.json').version)")" "$find_rc" restart >>"$LOG" 2>&1 || true
+    fi
+  fi
+  exit $code
+}
+RESTORE_ACTIVE=1
+trap restore_on_error EXIT
 
 export DSH_HOME="$HOME_DIR"
 export PATH="$ROOT/node/bin:$ROOT/tools/node_modules/.bin:$PATH"
@@ -41,10 +66,12 @@ fi
 # pnpm treats an unchanged "file:" dependency spec as up to date and may leave
 # the previous snapshot in node_modules. Refresh the installed copy from this
 # exact source tree so a redeploy never runs stale code.
-INSTALLED="$PROFILE/node_modules/dsh-mission-tower"
+[ "$PLUGIN_SRC" != "$INSTALLED" ] || die "插件源码目录与安装目录相同，拒绝覆盖"
 rm -rf "$INSTALLED"
 mkdir -p "$INSTALLED"
-cp -a "$PLUGIN_SRC/." "$INSTALLED/"
+for item in index.js client.js cordis.patch.yml icon.svg package.json README.md LICENSE src locale docs scripts; do
+  if [ -e "$PLUGIN_SRC/$item" ]; then cp -a "$PLUGIN_SRC/$item" "$INSTALLED/"; fi
+done
 log "已同步最新插件副本到 $INSTALLED"
 
 # Ensure the bundle is selected without touching other plugins (e.g. dsh-workhub).
@@ -80,11 +107,21 @@ for candidate in "$ROOT/install-dsh-rc.sh" "$HOME/install-dsh-rc.sh" "$(dirname 
 done
 if [ -n "$RC_SCRIPT" ]; then
   log "重启隔离 DSH 实例（不修改其他 profile）"
+  STAMP_FILE="$ROOT/logs/.mission-tower-deploy-stamp"
+  touch "$STAMP_FILE"
   DSH_VERSION="$("$NODE" -e "process.stdout.write(require('$ROOT/app/node_modules/@deepseek-ai/dsh/package.json').version)")" "$RC_SCRIPT" restart
+  HEALTHY=0
+  for _ in $(seq 1 30); do
+    if [ -f "$ROOT/logs/web.log" ] && [ "$ROOT/logs/web.log" -nt "$STAMP_FILE" ] && grep -q 'dsh web: listening' "$ROOT/logs/web.log"; then HEALTHY=1; break; fi
+    sleep 1
+  done
+  [ "$HEALTHY" = "1" ] || die "重启后未观察到新的 DSH listening 日志"
+  rm -f "$STAMP_FILE"
 else
   die "未找到隔离实例的 install-dsh-rc.sh；请手动重启隔离 web 实例"
 fi
 
-log "部署完成；访问地址："
-grep -o 'http://[^ ]*index[^ ]*\|http://[^ ]*?token=[A-Za-z0-9_-]*' "$ROOT/logs/web.log" | tail -2 || true
+log "部署完成；访问地址（启动 token 仅保存在权限受控的日志中）："
+grep -o 'http://[^ ]*' "$ROOT/logs/web.log" | tail -1 | sed 's/?token=.*//' || true
 log "日志：$ROOT/logs/web.log"
+RESTORE_ACTIVE=0

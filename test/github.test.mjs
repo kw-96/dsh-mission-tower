@@ -61,7 +61,7 @@ test('成功映射、请求头与请求体', async () => {
     'POST /repos/acme/widgets/issues/42/comments': [201, { id: 77, html_url: `${PR_URL}#issuecomment-77`, body: '已验收' }],
     [`GET /repos/acme/widgets/commits/${HEAD}/check-runs`]: [200, { total_count: 1, check_runs: [{ id: 9001, name: 'mission-verifier', head_sha: HEAD, status: 'completed', conclusion: 'success', html_url: RUN_URL, external_id: 'verify:42' }] }],
   }
-  await withServer((req, res) => reply(res, ...(routes[`${req.method} ${req.path}`] ?? [404, { message: 'not found' }])), async ({ make, requests }) => {
+  await withServer((req, res) => reply(res, ...(routes[`${req.method} ${req.path.split('?')[0]}`] ?? [404, { message: 'not found' }])), async ({ make, requests }) => {
     const gh = make()
     assert.deepEqual(await gh.getRepo('acme', 'widgets'), { fullName: 'acme/widgets', defaultBranch: 'main', private: true, permissions: { admin: false, push: true } })
     assert.deepEqual(await gh.getRef('acme', 'widgets', 'main'), { ref: 'refs/heads/main', sha: HEAD })

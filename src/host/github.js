@@ -68,7 +68,7 @@ export class GitHubClient {
     this.#token = token == null ? '' : String(token).trim()
     this.#fetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch
     const timeout = Number(timeoutMs)
-    this.#timeoutMs = Number.isFinite(timeout) && timeout > 0 ? timeout : 30000
+    this.#timeoutMs = Number.isFinite(timeout) && timeout > 0 ? Math.min(2147483647, Math.max(1, Math.floor(timeout))) : 30000
     this.#userAgent = String(userAgent || 'dsh-mission-tower')
   }
 
@@ -125,7 +125,7 @@ export class GitHubClient {
         throw new GitHubError(`GitHub API ${res.status}: ${this.#clean(base)}`, classify(res.status, res.headers, base), res.status)
       }
       if (res.status === 204 || !raw) return {}
-      if (data === undefined || data === null || typeof data !== 'object') {
+      if (data === undefined || data === null || typeof data !== 'object' || Array.isArray(data)) {
         throw new GitHubError('GitHub API 返回了无法解析或非对象的 JSON 响应', 'UNKNOWN', res.status)
       }
       return data
@@ -206,10 +206,18 @@ export class GitHubClient {
 
   /** 列出某个提交/引用上的 Check Runs。@returns {Promise<{totalCount:number, checkRuns:Array<object>}>} */
   async listCheckRuns(owner, repo, ref, options = {}) {
-    const d = await this.#request('GET', `/repos/${enc(owner)}/${enc(repo)}/commits/${encPath(ref)}/check-runs`, { signal: readSignal(options) })
+    const runs = []
+    let totalCount = 0
+    for (let page = 1; page <= 10; page += 1) {
+      const d = await this.#request('GET', `/repos/${enc(owner)}/${enc(repo)}/commits/${encPath(ref)}/check-runs?per_page=100&page=${page}`, { signal: readSignal(options) })
+      totalCount = Number(d.total_count ?? totalCount) || totalCount
+      const batch = Array.isArray(d.check_runs) ? d.check_runs : []
+      runs.push(...batch)
+      if (runs.length >= totalCount || batch.length < 100) break
+    }
     return {
-      totalCount: d.total_count ?? 0,
-      checkRuns: (d.check_runs ?? []).map(run => ({
+      totalCount,
+      checkRuns: runs.map(run => ({
         id: run.id, name: run.name, headSha: run.head_sha, status: run.status,
         conclusion: run.conclusion ?? null, htmlUrl: run.html_url, externalId: run.external_id ?? null,
       })),

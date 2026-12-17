@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { isUtf8 } from 'node:buffer'
 import { checkWriteScope } from './policy.js'
 import { redact, safeMessage, sha256, TowerError } from './util.js'
 
@@ -15,7 +16,12 @@ function scrubbedEnv(extra = {}) {
     if (/(?:KEY|PASSWORD|SECRET|TOKEN|CREDENTIAL)/i.test(key)) continue
     out[key] = value
   }
-  return { ...out, GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1', GIT_CONFIG_NOSYSTEM: '1', ...extra }
+  return { ...out, GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_LITERAL_PATHSPECS: '1', ...extra }
+}
+
+function clampTimeout(value, fallback = 60000) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.min(2147483647, Math.max(1000, Math.floor(n))) : fallback
 }
 
 /**
@@ -28,13 +34,17 @@ export class GitBroker {
     this.stateDir = stateDir
     this.worktreesRoot = path.join(stateDir, 'worktrees')
     this.verifyRoot = path.join(stateDir, 'verify')
-    this.mirrorsRoot = path.join(stateDir, 'git')
+    this.mirrorsRoot = config.forge?.local?.managedRoot || path.join(stateDir, 'git')
     this.emptyGitConfig = path.join(stateDir, 'gitconfig-empty')
+    fs.mkdirSync(this.mirrorsRoot, { recursive: true })
     fs.mkdirSync(this.emptyGitConfig, { recursive: true })
     fs.writeFileSync(path.join(this.emptyGitConfig, 'config'), '', { flag: 'a' })
     this.askpassPath = path.join(stateDir, process.platform === 'win32' ? 'git-askpass.cmd' : 'git-askpass.sh')
     if (process.platform === 'win32') {
-      fs.writeFileSync(this.askpassPath, '@echo off\r\nif /I "%1"=="Username" (\r\n  echo x-access-token\r\n) else (\r\n  echo %MT_GIT_TOKEN%\r\n)\r\n')
+      const helper = path.join(stateDir, 'git-askpass-helper.js')
+      fs.writeFileSync(helper, "const prompt = String(process.argv[2] || ''); process.stdout.write(/Username/i.test(prompt) ? 'x-access-token' : String(process.env.MT_GIT_TOKEN || ''));\n")
+      const quoted = value => `"${String(value).replace(/"/g, '""')}"`
+      fs.writeFileSync(this.askpassPath, `@echo off\r\n${quoted(process.execPath)} ${quoted(helper)} %*\r\n`)
     } else {
       fs.writeFileSync(this.askpassPath, '#!/bin/sh\ncase "$1" in\n  Username*) printf "%s" "x-access-token" ;;\n  *) printf "%s" "$MT_GIT_TOKEN" ;;\nesac\n')
       fs.chmodSync(this.askpassPath, 0o700)
@@ -62,7 +72,7 @@ export class GitBroker {
     ]
     return new Promise((resolve, reject) => {
       execFile('git', commandArgs, {
-        cwd, encoding: 'utf8', timeout: opts.timeoutMs || 60000, maxBuffer: 16 * 1024 * 1024,
+        cwd, encoding: 'utf8', timeout: clampTimeout(opts.timeoutMs, 60000), maxBuffer: 16 * 1024 * 1024,
         windowsHide: true, env: scrubbedEnv({ GIT_CONFIG_GLOBAL: path.join(this.emptyGitConfig, 'config'), ...(opts.env || {}) }),
       }, (error, stdout, stderr) => {
         if (error) {
@@ -87,7 +97,7 @@ export class GitBroker {
     ]
     return new Promise((resolve, reject) => {
       execFile('git', commandArgs, {
-        cwd: opts.cwd, encoding: 'buffer', timeout: opts.timeoutMs || 60000, maxBuffer: 16 * 1024 * 1024,
+        cwd: opts.cwd, encoding: 'buffer', timeout: clampTimeout(opts.timeoutMs, 60000), maxBuffer: 16 * 1024 * 1024,
         windowsHide: true, env: scrubbedEnv({ GIT_CONFIG_GLOBAL: path.join(this.emptyGitConfig, 'config'), ...(opts.env || {}) }),
       }, (error, stdout, stderr) => {
         if (error) { reject(new TowerError(`git ${args[0] || ''} 失败：${safeMessage(error)}`, opts.code || 'GIT_COMMAND_FAILED')); return }
@@ -103,7 +113,7 @@ export class GitBroker {
   runExternal(bin, args, opts = {}) {
     return new Promise((resolve, reject) => {
       execFile(bin, args, {
-        cwd: opts.cwd, encoding: 'utf8', timeout: opts.timeoutMs || 180000, maxBuffer: 16 * 1024 * 1024,
+        cwd: opts.cwd, encoding: 'utf8', timeout: clampTimeout(opts.timeoutMs, 180000), maxBuffer: 16 * 1024 * 1024,
         windowsHide: true, env: scrubbedEnv(opts.env || {}),
       }, (error, stdout, stderr) => {
         if (error) { reject(new Error(String(stderr || error.message || '').trim().slice(0, 500) || 'command failed')); return }
@@ -122,10 +132,19 @@ export class GitBroker {
       if (!fs.existsSync(mirror)) {
         await this.run(['clone', '--bare', '--no-hardlinks', url, mirror], { timeoutMs: 180000, env: authEnv })
       }
-      // GitHub's authoritative base branch lives on the remote; keep the managed local mirror in sync.
-      await this.run(['-C', mirror, 'fetch', '--prune', '--no-tags', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeoutMs: 120000, env: authEnv })
-      const remoteSha = (await this.run(['-C', mirror, 'rev-parse', `refs/remotes/origin/${branch}`], { timeoutMs: 30000 })).stdout.trim()
-      await this.run(['-C', mirror, 'update-ref', `refs/heads/${branch}`, remoteSha], { timeoutMs: 30000 })
+      // GitHub's authoritative base branch lives on the remote; keep the managed local mirror in sync with CAS.
+      let remoteSha = ''
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await this.run(['-C', mirror, 'fetch', '--prune', '--no-tags', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeoutMs: 120000, env: authEnv })
+        remoteSha = (await this.run(['-C', mirror, 'rev-parse', `refs/remotes/origin/${branch}`], { timeoutMs: 30000 })).stdout.trim()
+        let old = null
+        try { old = (await this.run(['-C', mirror, 'rev-parse', `refs/heads/${branch}`], { timeoutMs: 30000 })).stdout.trim() } catch { old = null }
+        if (old === remoteSha) break
+        try {
+          await this.run(['-C', mirror, 'update-ref', `refs/heads/${branch}`, remoteSha, ...(old ? [old] : [])], { timeoutMs: 30000 })
+          break
+        } catch (error) { if (attempt === 2) throw error }
+      }
       this.ensureMirrorExcludes(mirror)
       return { mirrorPath: mirror, baseSha: remoteSha, branch }
     }
@@ -183,13 +202,38 @@ export class GitBroker {
       const dependencies = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }
       if (Object.keys(dependencies).length === 0) return false
       if (mission.repo.provider === 'local' && this.linkLocalDependencies(mission, worktreePath)) return true
-      const key = sha256(JSON.stringify({ dependencies: pkg.dependencies || {}, devDependencies: pkg.devDependencies || {} })).slice(0, 16)
-      const depsDir = path.join(this.stateDir, 'git-deps', `${mission.id}-${key}`)
+      const lockHashes = {}
+      for (const lockfile of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'npm-shrinkwrap.json']) {
+        const lockPath = path.join(worktreePath, lockfile)
+        lockHashes[lockfile] = fs.existsSync(lockPath) ? sha256(fs.readFileSync(lockPath)) : null
+      }
+      const installDependencies = { ...dependencies, ...(pkg.optionalDependencies || {}), ...(pkg.peerDependencies || {}) }
+      const key = sha256(JSON.stringify({
+        dependencies: pkg.dependencies || {}, devDependencies: pkg.devDependencies || {}, optionalDependencies: pkg.optionalDependencies || {}, peerDependencies: pkg.peerDependencies || {},
+        locks: lockHashes, node: process.version, platform: process.platform, arch: process.arch, registry: process.env.npm_config_registry || '',
+      })).slice(0, 20)
+      const depsRoot = path.join(this.stateDir, 'git-deps')
+      const depsDir = path.join(depsRoot, `${mission.id}-${key}`)
       const cacheModules = path.join(depsDir, 'node_modules')
       if (!fs.existsSync(cacheModules)) {
-        fs.mkdirSync(depsDir, { recursive: true })
-        fs.writeFileSync(path.join(depsDir, 'package.json'), JSON.stringify({ name: 'mission-tower-deps', version: '1.0.0', private: true, dependencies }, null, 2))
-        await this.runExternal('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'], { cwd: depsDir, timeoutMs: 180000 })
+        fs.mkdirSync(depsRoot, { recursive: true })
+        const lockDir = `${depsDir}.lock`
+        let locked = false
+        for (let attempt = 0; attempt < 120 && !fs.existsSync(cacheModules); attempt += 1) {
+          try { fs.mkdirSync(lockDir); locked = true; break } catch { await new Promise(resolve => setTimeout(resolve, 250)) }
+        }
+        if (locked) {
+          try {
+            if (!fs.existsSync(cacheModules)) {
+              const staging = path.join(depsRoot, `.staging-${mission.id}-${key}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`)
+              fs.mkdirSync(staging, { recursive: true })
+              fs.writeFileSync(path.join(staging, 'package.json'), JSON.stringify({ name: 'mission-tower-deps', version: '1.0.0', private: true, dependencies: installDependencies }, null, 2))
+              await this.runExternal('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'], { cwd: staging, timeoutMs: 180000 })
+              if (!fs.existsSync(cacheModules)) fs.renameSync(staging, depsDir)
+              else fs.rmSync(staging, { recursive: true, force: true })
+            }
+          } finally { try { fs.rmSync(lockDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+        }
       }
       if (fs.existsSync(cacheModules)) {
         fs.symlinkSync(cacheModules, target, process.platform === 'win32' ? 'junction' : 'dir')
@@ -210,8 +254,16 @@ export class GitBroker {
     try { current = (await this.run(['-C', source, 'symbolic-ref', '--short', 'HEAD'], { timeoutMs: 15000 })).stdout.trim() } catch { current = '' }
     if (current !== branch) return { synced: false, reason: `branch-mismatch:${current || 'detached'}` }
     await this.run(['-C', source, 'fetch', this.mirrorPath(mission), `refs/heads/${branch}`], { timeoutMs: 30000 })
+    // Re-check the user's working tree immediately before the fast-forward; they may have switched branch or started editing.
+    const statusAfter = await this.run(['-C', source, 'status', '--porcelain=v1'], { timeoutMs: 30000 })
+    if (statusAfter.stdout.trim()) return { synced: false, reason: 'working-tree-dirty' }
+    let currentAfter = ''
+    try { currentAfter = (await this.run(['-C', source, 'symbolic-ref', '--short', 'HEAD'], { timeoutMs: 15000 })).stdout.trim() } catch { currentAfter = '' }
+    if (currentAfter !== branch) return { synced: false, reason: `branch-mismatch:${currentAfter || 'detached'}` }
+    const botName = this.config.forge?.github?.botName || 'mission-tower-bot'
+    const botEmail = this.config.forge?.github?.botEmail || 'mission-tower-bot@users.noreply.github.com'
     try {
-      await this.run(['-C', source, '-c', 'user.name=Mission Tower', '-c', 'user.email=mission-tower@local', 'merge', '--ff-only', sha], { timeoutMs: 60000 })
+      await this.run(['-C', source, '-c', `user.name=${botName}`, '-c', `user.email=${botEmail}`, 'merge', '--ff-only', sha], { timeoutMs: 60000 })
     } catch { return { synced: false, reason: 'not-fast-forward' } }
     const head = (await this.run(['-C', source, 'rev-parse', 'HEAD'], { timeoutMs: 15000 })).stdout.trim()
     return { synced: head === sha, path: source, branch, sha: head }
@@ -278,23 +330,28 @@ export class GitBroker {
   }
 
   /** Validate the staged index blobs (not the mutable worktree) before creating a commit. */
-  async validateStaged(worktreePath, files, task, mission) {
+  async validateStaged(worktreePath, files, task, mission, opts = {}) {
+    const env = opts.env || {}
+    const deletedFiles = opts.deletedFiles || new Set()
     const scope = checkWriteScope(files, task, mission)
     if (!scope.ok) throw new TowerError(`变更命中策略：${scope.violations.map(v => `${v.path}（${v.reason}）`).join('；')}`, 'POLICY_SCOPE_VIOLATION', { violations: scope.violations })
     for (const file of files) {
-      const { stdout } = await this.run(['-C', worktreePath, 'ls-files', '-s', '-z', '--', file], { timeoutMs: 30000 })
+      const { stdout } = await this.run(['-C', worktreePath, 'ls-files', '-s', '-z', '--', file], { timeoutMs: 30000, env })
       const entry = stdout.split('\0').find(item => item.length > 0)
-      if (!entry) continue
+      if (!entry) {
+        if (deletedFiles.has(file)) continue
+        throw new TowerError(`暂存对象缺失：${file}`, 'STAGED_OBJECT_INVALID')
+      }
       const match = entry.match(/^(\d+) ([0-9a-f]+) \d+\t(.+)$/s)
       if (!match) throw new TowerError(`无法解析暂存对象：${file}`, 'STAGED_OBJECT_INVALID')
       const mode = match[1]
       const objectSha = match[2]
       if (mode === '120000') throw new TowerError(`不允许提交符号链接：${file}`, 'POLICY_SYMLINK')
       if (mode === '160000') throw new TowerError(`不允许提交子模块：${file}`, 'POLICY_GITLINK')
-      const size = Number((await this.run(['-C', worktreePath, 'cat-file', '-s', objectSha], { timeoutMs: 30000 })).stdout.trim())
+      const size = Number((await this.run(['-C', worktreePath, 'cat-file', '-s', objectSha], { timeoutMs: 30000, env })).stdout.trim())
       if (size > MAX_FILE_BYTES) throw new TowerError(`文件过大（>${MAX_FILE_BYTES} 字节）：${file}`, 'POLICY_FILE_TOO_LARGE')
-      const buf = await this.runBuffer(['-C', worktreePath, 'cat-file', 'blob', objectSha], { timeoutMs: 30000 })
-      if (buf.includes(0)) throw new TowerError(`不允许提交二进制文件：${file}`, 'POLICY_BINARY_FILE')
+      const buf = await this.runBuffer(['-C', worktreePath, 'cat-file', 'blob', objectSha], { timeoutMs: 30000, env })
+      if (buf.includes(0) || !isUtf8(buf)) throw new TowerError(`不允许提交二进制文件：${file}`, 'POLICY_BINARY_FILE')
       const textContent = buf.toString('utf8')
       if (SECRET_PATTERN.test(textContent)) throw new TowerError(`变更疑似包含秘密凭据：${file}`, 'POLICY_SECRET_LEAK')
     }
@@ -302,18 +359,39 @@ export class GitBroker {
 
   /** Stage first, validate the exact staged index blobs, then commit without re-reading the worktree. */
   async collectAndCommit(mission, task, attempt, worktreePath, branch) {
-    await this.run(['-C', worktreePath, 'add', '-A', '--', '.'], { timeoutMs: 30000 })
-    const staged = await this.run(['-C', worktreePath, 'diff', '--cached', '--name-only', '-z', '--no-renames'], { timeoutMs: 30000 })
-    const files = [...new Set(staged.stdout.split('\0').filter(Boolean).map(file => file.replace(/\\/g, '/')))].sort()
-    if (files.length === 0) return { changed: false, files: [], summary: 'Worker 未产生任何文件改动' }
-    await this.validateStaged(worktreePath, files, task, mission)
-    const message = `mission-tower(${task.id}): ${(task.title || '实现任务').slice(0, 120)}\n\nTask: ${task.id}\nAttempt: ${attempt.id}`
-    await this.run(['-C', worktreePath, '-c', 'user.name=Mission Tower Bot', '-c', 'user.email=mission-tower-bot@local', 'commit', '--no-verify', '-m', message], { timeoutMs: 30000 })
-    const headSha = (await this.run(['-C', worktreePath, 'rev-parse', 'HEAD'], { timeoutMs: 30000 })).stdout.trim()
-    const baseSha = attempt.baseSha
-    const statOut = (await this.run(['-C', worktreePath, 'diff', '--stat', `${baseSha}..${headSha}`], { timeoutMs: 30000 })).stdout.trim()
-    const numstat = (await this.run(['-C', worktreePath, 'diff', '--numstat', `${baseSha}..${headSha}`], { timeoutMs: 30000 })).stdout.trim()
-    return { changed: true, files, headSha, branch, baseSha, diffStat: statOut, numstat, diffHash: sha256(files.join('\n') + headSha), summary: `${files.length} 个文件变更` }
+    const privateDir = path.join(this.stateDir, 'private-index')
+    fs.mkdirSync(privateDir, { recursive: true })
+    const indexPath = path.join(privateDir, `${attempt.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.index`)
+    const indexEnv = { GIT_INDEX_FILE: indexPath }
+    try {
+      // Stage into a private index, validate it, and commit the same immutable tree object.
+      await this.run(['-C', worktreePath, 'read-tree', 'HEAD'], { timeoutMs: 30000, env: indexEnv })
+      await this.run(['-C', worktreePath, 'add', '-A', '--', '.'], { timeoutMs: 30000, env: indexEnv })
+      const staged = await this.run(['-C', worktreePath, 'diff', '--cached', '--name-only', '-z', '--no-renames'], { timeoutMs: 30000, env: indexEnv })
+      const files = [...new Set(staged.stdout.split('\0').filter(Boolean).map(file => file.replace(/\\/g, '/')))].sort()
+      if (files.length === 0) return { changed: false, files: [], deletedFiles: [], summary: 'Worker 未产生任何文件改动' }
+      const deletedOut = await this.run(['-C', worktreePath, 'diff', '--cached', '--diff-filter=D', '--name-only', '-z', '--no-renames'], { timeoutMs: 30000, env: indexEnv })
+      const deletedFiles = deletedOut.stdout.split('\0').filter(Boolean).map(file => file.replace(/\\/g, '/')).sort()
+      await this.validateStaged(worktreePath, files, task, mission, { env: indexEnv, deletedFiles: new Set(deletedFiles) })
+      const treeSha = (await this.run(['-C', worktreePath, 'write-tree'], { timeoutMs: 30000, env: indexEnv })).stdout.trim()
+      const message = `mission-tower(${task.id}): ${(task.title || '实现任务').slice(0, 120)}\n\nTask: ${task.id}\nAttempt: ${attempt.id}`
+      const botName = this.config.forge?.github?.botName || 'mission-tower-bot'
+      const botEmail = this.config.forge?.github?.botEmail || 'mission-tower-bot@users.noreply.github.com'
+      const commitEnv = { ...indexEnv, GIT_AUTHOR_NAME: botName, GIT_AUTHOR_EMAIL: botEmail, GIT_COMMITTER_NAME: botName, GIT_COMMITTER_EMAIL: botEmail }
+      const headSha = (await this.run(['-C', worktreePath, 'commit-tree', treeSha, '-p', 'HEAD', '-m', message], { timeoutMs: 30000, env: commitEnv })).stdout.trim()
+      const baseSha = attempt.baseSha
+      const currentHead = (await this.run(['-C', worktreePath, 'rev-parse', 'HEAD'], { timeoutMs: 30000 })).stdout.trim()
+      if (currentHead !== baseSha) throw new TowerError('工作树 HEAD 已偏离可信基线', 'HEAD_MISMATCH')
+      await this.run(['-C', worktreePath, 'update-ref', `refs/heads/${branch}`, headSha, baseSha], { timeoutMs: 30000, code: 'REF_CAS_FAILED' })
+      const verifyHead = (await this.run(['-C', worktreePath, 'rev-parse', 'HEAD'], { timeoutMs: 30000 })).stdout.trim()
+      if (verifyHead !== headSha) throw new TowerError('提交后分支 head 校验失败', 'COMMIT_VERIFY_FAILED')
+      const statOut = (await this.run(['-C', worktreePath, 'diff', '--stat', `${baseSha}..${headSha}`], { timeoutMs: 30000 })).stdout.trim()
+      const numstat = (await this.run(['-C', worktreePath, 'diff', '--numstat', `${baseSha}..${headSha}`], { timeoutMs: 30000 })).stdout.trim()
+      return { changed: true, files, deletedFiles, headSha, branch, baseSha, diffStat: statOut, numstat, diffHash: sha256(files.join('\n') + headSha), summary: `${files.length} 个文件变更` }
+    } finally {
+      try { fs.rmSync(indexPath, { force: true }) } catch { /* ignore */ }
+      try { fs.rmSync(`${indexPath}.lock`, { force: true }) } catch { /* ignore */ }
+    }
   }
 
   async createVerifyWorktree(mission, change) {
@@ -332,7 +410,8 @@ export class GitBroker {
     const mirror = this.mirrorPath(mission)
     try { await this.run(['-C', mirror, 'worktree', 'remove', '--force', resolved], { timeoutMs: 30000 }) } catch { /* best effort */ }
     try { await this.run(['-C', mirror, 'worktree', 'prune'], { timeoutMs: 30000 }) } catch { /* best effort */ }
-    return true
+    if (fs.existsSync(resolved)) { try { fs.rmSync(resolved, { recursive: true, force: true }) } catch { /* best effort */ } }
+    return !fs.existsSync(resolved)
   }
 
   async readFileAt(mission, sha, filePath) {

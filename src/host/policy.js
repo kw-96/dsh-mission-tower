@@ -10,13 +10,13 @@ export const DEFAULT_GUARDRAILS = [
 ]
 
 export const DEFAULT_PROTECTED_PATHS = [
-  '.git/**', '.env', '.env.*', '**/.env', '**/.env.*', '**/*.pem', '**/*.key',
-  '**/id_rsa*', '**/id_ed25519*', 'node_modules/**', '.github/workflows/**',
-  '.github/actions/**', 'mission-tower/**',
+  '.git/**', '**/.git/**', '.env', '.env.*', '**/.env', '**/.env.*', '**/*.pem', '**/*.key',
+  '**/id_rsa*', '**/id_ed25519*', 'node_modules/**', '**/node_modules/**', '.github/workflows/**',
+  '**/.github/workflows/**', '.github/actions/**', '**/.github/actions/**', 'mission-tower/**',
 ]
 
 export function normalizeRelative(filePath) {
-  return String(filePath || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  return String(filePath || '').replace(/\\/g, '/').split('/').filter(segment => segment !== '' && segment !== '.').join('/')
 }
 
 /** Basic glob supporting **, * and ? across path segments. */
@@ -35,10 +35,12 @@ export function globToRegExp(glob) {
   return new RegExp('^' + out + '$')
 }
 
-export function matchGlob(pattern, filePath) {
+export function matchGlob(pattern, filePath, options = {}) {
   const target = normalizeRelative(filePath)
   if (!pattern || pattern === '**' || pattern === '.') return true
-  return globToRegExp(pattern).test(target)
+  const flags = (options.ignoreCase ?? (process.platform === 'win32')) ? 'i' : ''
+  const regex = globToRegExp(pattern)
+  return (flags ? new RegExp(regex.source, flags) : regex).test(target)
 }
 
 export function isProtectedPath(filePath, charter) {
@@ -54,8 +56,9 @@ export function checkWriteScope(files, task, charter) {
   const scopes = Array.isArray(task.writeScopes) && task.writeScopes.length > 0 ? task.writeScopes : ['**']
   const violations = []
   for (const raw of files) {
+    const rawText = String(raw ?? '').replace(/\\/g, '/')
     const file = normalizeRelative(raw)
-    if (!file || file.startsWith('/') || file.split('/').includes('..')) {
+    if (!file || rawText.startsWith('/') || /^[A-Za-z]:\//.test(rawText) || path.posix.isAbsolute(rawText) || rawText.split('/').includes('..') || rawText.includes('\0')) {
       violations.push({ path: raw, reason: '非法路径' })
       continue
     }
@@ -73,13 +76,15 @@ export function normalizeRiskTier(value, fallback = 'R1') {
 }
 
 export function riskAllowed(taskTier, allowanceTier) {
-  const task = RISK_ORDER[taskTier] ?? 1
-  const allowed = RISK_ORDER[allowanceTier] ?? 0
-  return task <= allowed
+  const task = RISK_ORDER[String(taskTier || '').toUpperCase()]
+  const allowed = RISK_ORDER[String(allowanceTier || '').toUpperCase()]
+  return Number.isInteger(task) && Number.isInteger(allowed) && task <= allowed
 }
 
+/** Start of the Host's local calendar day, expressed as an ISO instant for ledger comparisons. */
 export function dayStartIso(now = Date.now()) {
-  return new Date(now).toISOString().slice(0, 10) + 'T00:00:00.000Z'
+  const d = new Date(now)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).toISOString()
 }
 
 export function budgetStatus(mission, store, now = Date.now()) {

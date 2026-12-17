@@ -52,8 +52,13 @@ export class LocalForge {
   }
 
   async getPullRequest(change) {
-    const head = await this.service.gitBroker.baseSha(this.mission).catch(() => null)
-    const merged = head === change.headSha
+    const mirror = this.service.gitBroker.mirrorPath(this.mission)
+    const baseRef = `refs/heads/${change.baseRef || this.mission.repo.defaultBranch || 'main'}`
+    let merged = false
+    try {
+      await this.service.gitBroker.run(['-C', mirror, 'merge-base', '--is-ancestor', change.headSha, baseRef], { timeoutMs: 30000 })
+      merged = true
+    } catch { merged = false }
     return { state: merged ? 'merged' : 'open', merged, headSha: change.headSha, baseRef: change.baseRef, mergeCommitSha: merged ? change.headSha : null }
   }
 }
@@ -73,6 +78,9 @@ export class GitHubForge {
   async preflight() {
     try {
       const repo = await this.client.getRepo(this.mission.repo.owner, this.mission.repo.repo)
+      if (repo.defaultBranch && this.mission.repo.defaultBranch && repo.defaultBranch !== this.mission.repo.defaultBranch) {
+        return { ok: false, detail: `GitHub 默认分支已变为 ${repo.defaultBranch}（当前配置 ${this.mission.repo.defaultBranch}），请重新立项以刷新分支` }
+      }
       return { ok: true, detail: `GitHub · ${repo.fullName}（默认分支 ${repo.defaultBranch}）` }
     } catch (error) {
       return { ok: false, detail: `GitHub 不可用：${safeMessage(error, 240)}` }
@@ -94,19 +102,28 @@ export class GitHubForge {
         body: `Autonomous change from Mission Tower.\n\nTask: ${task.id}\nHead: ${change.headSha}\n\n${truncate(task.description, 3000)}`,
         head: change.branch, base: change.baseRef, draft: false,
       })
+    // Persist the PR identity before issuing the reporter check so retries/crashes never orphan it.
+    const prUrl = existing.url || `https://github.com/${owner}/${repo}/pull/${existing.number}`
+    this.service.store.update('change', change.id, current => ({ ...current, prNumber: existing.number, prUrl, provider: 'github' }))
     let check = null
     try {
-      check = await this.client.createCheckRun(owner, repo, {
-        name: 'mission-tower/verified', headSha: change.headSha, status: 'completed',
-        conclusion: evidence.passed ? 'success' : 'failure',
+      const externalId = `${change.id}:${change.headSha}`
+      const desiredConclusion = evidence.passed ? 'success' : 'failure'
+      let existingCheck = null
+      try {
+        const listed = await this.client.listCheckRuns(owner, repo, change.headSha)
+        existingCheck = (listed.checkRuns || []).find(run => run.name === 'mission-tower/verified' && run.externalId === externalId && run.conclusion === desiredConclusion) || null
+      } catch { /* listing is an optimization; create is still safe */ }
+      check = existingCheck || await this.client.createCheckRun(owner, repo, {
+        name: 'mission-tower/verified', headSha: change.headSha, status: 'completed', conclusion: desiredConclusion,
         title: evidence.passed ? '独立验证通过' : '独立验证未通过',
         summary: truncate((evidence.gates || []).map(gate => `${gate.passed ? 'PASS' : 'FAIL'} ${gate.label}`).join('\n'), 2000),
-        externalId: `${change.id}:${change.headSha}`,
+        externalId,
       })
     } catch (error) {
       throw new TowerError(`VerificationReporter 签发检查失败：${safeMessage(error, 240)}`, 'REPORTER_CHECK_FAILED')
     }
-    return { number: existing.number, url: existing.url || `https://github.com/${owner}/${repo}/pull/${existing.number}`, state: 'open', draft: false, headSha: change.headSha, baseRef: change.baseRef, provider: 'github', reporterCheck: { id: check.id, name: 'mission-tower/verified', conclusion: check.conclusion } }
+    return { number: existing.number, url: prUrl, state: 'open', draft: false, headSha: change.headSha, baseRef: change.baseRef, provider: 'github', reporterCheck: { id: check.id, name: 'mission-tower/verified', conclusion: check.conclusion } }
   }
 
   async mergeChangeRequest(change, { expectedHeadSha }) {
@@ -117,13 +134,22 @@ export class GitHubForge {
       const result = await this.client.mergePullRequest(owner, repo, change.prNumber, { sha: expectedHeadSha, mergeMethod: 'merge', commitTitle: `[Mission Tower] ${truncate(change.taskTitle || 'verified change', 100)}` })
       let pr = null
       try { pr = await this.client.getPullRequest(owner, repo, change.prNumber) } catch { /* readback optional; merge result authoritative */ }
-      return { merged: result.merged === true || pr?.merged === true, sha: pr?.mergeCommitSha || result.sha || expectedHeadSha }
+      const merged = result.merged === true || pr?.merged === true
+      const sha = result.merged === true ? (result.sha || (pr?.merged ? pr.mergeCommitSha : null)) : (pr?.merged ? pr.mergeCommitSha : null)
+      if (!merged) throw new TowerError('合并没有被确认', 'MERGE_UNCONFIRMED')
+      if (!sha) throw new TowerError('合并已成功但未取得合并提交 SHA，等待对账', 'MERGE_UNKNOWN')
+      return { merged: true, sha }
     } catch (error) {
       if (error instanceof GitHubError && (error.code === 'CONFLICT' || error.code === 'VALIDATION')) {
         let pr = null
-        try { pr = await this.client.getPullRequest(owner, repo, change.prNumber) } catch { /* ignore */ }
-        if (pr?.merged) return { merged: true, sha: pr.mergeCommitSha || expectedHeadSha }
+        try { pr = await this.client.getPullRequest(owner, repo, change.prNumber) } catch { throw new TowerError('合并结果未知，无法读取 PR 对账', 'MERGE_UNKNOWN') }
+        if (pr?.merged) {
+          if (pr.headSha !== expectedHeadSha || (pr.baseRef && pr.baseRef !== change.baseRef)) throw new TowerError('PR 的 head/base 与已验证变更不一致', 'MERGE_STALE')
+          if (!pr.mergeCommitSha) throw new TowerError('合并已成功但缺少 mergeCommitSha', 'MERGE_UNKNOWN')
+          return { merged: true, sha: pr.mergeCommitSha }
+        }
         if (pr && pr.headSha !== expectedHeadSha) throw new TowerError('合并前 head 发生变化', 'MERGE_STALE')
+        if (pr?.baseRef && pr.baseRef !== change.baseRef) throw new TowerError('PR base 分支发生变化', 'MERGE_STALE')
         throw new TowerError('GitHub 拒绝合并（保护规则/冲突/权限）', 'MERGE_BLOCKED')
       }
       if (error instanceof GitHubError && (error.code === 'NETWORK' || error.code === 'UNKNOWN')) {

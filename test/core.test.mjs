@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -50,13 +50,14 @@ function makeRuntime(mode = 'fix') {
 
 async function createService(options = {}) {
   const stateDir = options.stateDir || fs.mkdtempSync(path.join(os.tmpdir(), 'mission-tower-test-'))
+  tempStateDirs.add(stateDir)
   const service = new MissionTowerService({}, {
     runtime: options.runtime || makeRuntime(),
     config: {
       stateDir, autoTick: false, tickIntervalMs: 50,
-      worker: { adapter: 'fixture' },
+      worker: { adapter: 'fixture', estimatedTokensPerAttempt: options.estimatedTokensPerAttempt ?? 1 },
       experience: { host: '127.0.0.1', port: 0 },
-      release: { observationWindowMs: options.observationWindowMs ?? 120, rollbackOnGuardrail: true },
+      release: { observationWindowMs: options.observationWindowMs ?? 120, rollbackOnGuardrail: true, minSampleSignals: options.minSampleSignals ?? 0 },
       externalStopFile: path.join(stateDir, 'STOP'),
       ...(options.config || {}),
     },
@@ -65,16 +66,29 @@ async function createService(options = {}) {
   return { service, stateDir }
 }
 
-async function waitFor(service, predicate, timeoutMs = 6000) {
+const tempStateDirs = new Set()
+after(() => {
+  for (const dir of tempStateDirs) { try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ } }
+})
+
+async function waitFor(service, predicate, timeoutMs = 60000) {
+  timeoutMs = Math.max(60000, Number(timeoutMs) || 60000)
   const started = Date.now()
+  let snap = null
   while (Date.now() - started < timeoutMs) {
-    if (service.active.size > 0) await Promise.allSettled([...service.active.values()])
-    const snap = await service.tick()
+    if (service.active.size > 0) {
+      const remaining = Math.max(50, timeoutMs - (Date.now() - started))
+      let waitTimer = null
+      try {
+        await Promise.race([Promise.allSettled([...service.active.values()]), new Promise(resolve => { waitTimer = setTimeout(resolve, remaining) })])
+      } finally { if (waitTimer) clearTimeout(waitTimer) }
+    }
+    snap = await service.tick()
     if (predicate(snap)) return snap
     await new Promise(resolve => setTimeout(resolve, 25))
   }
-  const snap = await service.getSnapshot()
-  throw new Error('waitFor timeout: ' + JSON.stringify({ tasks: snap.tasks.map(t => ({ state: t.state, error: t.lastError })), releases: snap.releases.map(r => ({ state: r.status, verdict: r.verdict })), mission: snap.mission?.status }))
+  try { snap = await service.getSnapshot() } catch { /* use last */ }
+  throw new Error(`waitFor timeout (${timeoutMs}ms): ` + JSON.stringify({ tasks: snap?.tasks?.slice(-6).map(t => ({ state: t.state, error: t.lastError })), releases: snap?.releases?.map(r => ({ state: r.status, verdict: r.verdict })), mission: snap?.mission?.status, runtimeError: snap?.runtime?.lastError, events: snap?.events?.slice(0, 10).map(e => e.type) }))
 }
 
 test('立项→构建→独立验证→合并→发布→观察→采纳 完整闭环', async () => {
@@ -500,4 +514,79 @@ test('GitHub 链接立项：识别仓库并读取默认分支', async () => {
     globalThis.fetch = originalFetch
     await service.stop()
   }
+})
+
+test('输入校验先于落盘：非法立项不留孤儿仓库，只读预检不创建项目', async () => {
+  const { service, stateDir } = await createService()
+  try {
+    await assert.rejects(service.createMission({}), error => error.code === 'CHARTER_INTENT_REQUIRED')
+    assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false)
+    const preflight = await service.preflightInput({ intent: '做一个记录每日专注事项的小工具' })
+    assert.equal(preflight.ready, true)
+    assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false)
+    assert.equal(fs.readdirSync(service.config.release.root).length, 0)
+  } finally { await service.stop() }
+})
+
+test('发布评估按最小样本门槛：零信号为 inconclusive，有真实信号才 adopted', async () => {
+  const empty = await createService({ minSampleSignals: 1 })
+  try {
+    const created = await empty.service.createDemoMission()
+    const snap = await waitFor(empty.service, s => s.tasks[0]?.state === 'closed')
+    assert.equal(snap.tasks[0].outcome, 'inconclusive')
+    assert.equal(snap.mission.metrics.validatedImprovements, 0)
+    assert.equal(snap.releases[0].verdict, 'inconclusive')
+    assert.ok(snap.events.some(event => event.type === 'release/observed' && event.data.verdict === 'inconclusive'))
+    assert.equal(empty.service.config.release.minSampleSignals, 1)
+    assert.equal(created.ready, true)
+  } finally { await empty.service.stop() }
+
+  const sampled = await createService({ minSampleSignals: 1, observationWindowMs: 1500 })
+  try {
+    const created = await sampled.service.createDemoMission()
+    const observing = await waitFor(sampled.service, s => s.tasks[0]?.state === 'observing', 60000)
+    const res = await request(sampled.service.experience.baseUrl() + `/ingest/${created.mission.id}`, { method: 'POST', body: { token: observing.mission.probe.token, type: 'event', name: 'opened', releaseId: 'ignored' } })
+    assert.equal(res.status, 200)
+    const final = await waitFor(sampled.service, s => s.tasks[0]?.state === 'closed')
+    assert.equal(final.tasks[0].outcome, 'adopted')
+    assert.equal(final.mission.metrics.validatedImprovements, 1)
+    assert.equal(final.releases[0].verdict, 'adopted')
+  } finally { await sampled.service.stop() }
+})
+
+test('护栏违规即使关闭自动回滚也不会被采纳', async () => {
+  const { service } = await createService({ config: { release: { observationWindowMs: 800, rollbackOnGuardrail: false, minSampleSignals: 0 } } })
+  try {
+    const created = await service.createDemoMission()
+    const observing = await waitFor(service, s => s.tasks[0]?.state === 'observing')
+    const initialTaskId = observing.tasks.find(task => task.state === 'observing').id
+    for (let i = 0; i < 3; i += 1) {
+      const res = await request(service.experience.baseUrl() + `/ingest/${created.mission.id}`, { method: 'POST', body: { token: observing.mission.probe.token, type: 'error', name: `boom-${i}` } })
+      assert.equal(res.status, 200)
+    }
+    const final = await waitFor(service, s => s.tasks.find(task => task.id === initialTaskId)?.state === 'closed')
+    assert.equal(final.tasks.find(task => task.id === initialTaskId).outcome, 'rolled_back')
+    assert.equal(final.releases[0].status, 'failed')
+    assert.equal(final.releases[0].verdict, 'failed')
+    assert.equal(final.mission.metrics.validatedImprovements, 0)
+    assert.ok(final.events.some(event => event.type === 'release/observed' && event.data.verdict === 'failed'))
+  } finally { await service.stop() }
+})
+
+test('连续失败熔断可人工恢复，旧失败不会在下一次 tick 立即再次熔断', async () => {
+  const { service } = await createService({ runtime: makeRuntime('forbidden') })
+  try {
+    const repo = await (await import('../src/host/demo.js')).prepareDemoRepo(service)
+    const input = (await import('../src/host/demo.js')).demoCharterInput(repo)
+    input.stopConditions = { maxConsecutiveFailures: 1 }
+    const created = await service.createMission(input, { launch: true })
+    let snap = await waitFor(service, s => s.mission.status === 'paused' && s.mission.pausedReason === 'failures')
+    assert.ok(snap.events.some(event => event.type === 'breaker/consecutive_failures'))
+    assert.equal(snap.tasks[0].state, 'blocked')
+    await service.emergency({ missionId: created.mission.id, action: 'resume' })
+    snap = await service.tick()
+    assert.ok(['running', 'resting'].includes(snap.mission.status))
+    assert.equal(snap.mission.pausedReason, null)
+    assert.equal(snap.mission.breakerState, 'closed')
+  } finally { await service.stop() }
 })

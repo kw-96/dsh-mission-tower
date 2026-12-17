@@ -68,14 +68,17 @@ export class ExperienceServer {
 
   async stop() {
     if (!this.server) return
+    try { this.server.closeIdleConnections?.() } catch { /* optional */ }
     await new Promise(resolve => this.server.close(() => resolve()))
+    try { this.server.closeAllConnections?.() } catch { /* optional */ }
     this.server = null
   }
 
   baseUrl() {
     if (this.config.publicBaseUrl) return this.config.publicBaseUrl
     const host = this.config.host === '0.0.0.0' || this.config.host === '::' ? '127.0.0.1' : this.config.host
-    return `http://${host}:${this.port || this.config.port}`
+    const safeHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+    return `http://${safeHost}:${this.port || this.config.port}`
   }
 
   json(res, status, body) {
@@ -87,8 +90,24 @@ export class ExperienceServer {
     return new Promise((resolve, reject) => {
       let size = 0
       const chunks = []
-      req.on('data', chunk => { size += chunk.length; if (size > this.config.maxBodyBytes) { reject(new Error('payload too large')); req.destroy(); return } chunks.push(chunk) })
-      req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) } catch (error) { reject(new Error('invalid JSON')) } })
+      let tooLarge = false
+      req.on('data', chunk => {
+        if (tooLarge) return
+        size += chunk.length
+        if (size > this.config.maxBodyBytes) {
+          tooLarge = true
+          const error = new Error('payload too large'); error.status = 413; reject(error); req.resume(); return
+        }
+        chunks.push(chunk)
+      })
+      req.on('end', () => {
+        if (tooLarge) return
+        try {
+          const value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+          if (!value || typeof value !== 'object' || Array.isArray(value)) { const error = new Error('JSON body must be an object'); error.status = 400; reject(error); return }
+          resolve(value)
+        } catch { const error = new Error('invalid JSON'); error.status = 400; reject(error) }
+      })
       req.on('error', reject)
     })
   }
@@ -99,10 +118,23 @@ export class ExperienceServer {
     const pathname = url.pathname
     if (req.method === 'GET' && pathname === '/health') return this.json(res, 200, { ok: true, service: 'mission-tower-experience' })
     const ingest = pathname.match(/^\/(?:ingest|feedback)\/([^/]+)$/)
-    if (req.method === 'POST' && ingest) return this.handleIngest(req, res, decodeURIComponent(ingest[1]), pathname.startsWith('/feedback'))
+    if (req.method === 'POST' && ingest) {
+      let missionId
+      try { missionId = decodeURIComponent(ingest[1]) } catch { return this.json(res, 400, { ok: false, error: 'invalid mission id' }) }
+      return this.handleIngest(req, res, missionId, pathname.startsWith('/feedback'))
+    }
     if (req.method === 'GET' && pathname === '/probe.js') return this.handleProbe(res, url)
     const preview = pathname.match(/^\/preview\/([^/]+)(?:\/(.*))?$/)
-    if (req.method === 'GET' && preview) return this.handlePreview(res, decodeURIComponent(preview[1]), preview[2] || '')
+    if (req.method === 'GET' && preview) {
+      if (preview[2] === undefined && !pathname.endsWith('/')) {
+        res.writeHead(308, { location: `${pathname}/${url.search}`, 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      let missionId
+      try { missionId = decodeURIComponent(preview[1]) } catch { return this.json(res, 400, { ok: false, error: 'invalid mission id' }) }
+      return this.handlePreview(res, missionId, preview[2] || '')
+    }
     return this.json(res, 404, { ok: false, error: 'not found' })
   }
 
@@ -112,21 +144,30 @@ export class ExperienceServer {
 
   async handleIngest(req, res, missionId, isFeedback) {
     let body
-    try { body = await this.readJson(req) } catch (error) { return this.json(res, 400, { ok: false, error: safeMessage(error) }) }
+    try { body = await this.readJson(req) } catch (error) { return this.json(res, Number(error?.status) || 400, { ok: false, error: safeMessage(error) }) }
     const mission = this.missionFor(missionId)
     if (!mission) return this.json(res, 404, { ok: false, error: 'mission not found' })
     if (!tokenMatches(mission.probe?.token, body.token)) return this.json(res, 401, { ok: false, error: 'invalid probe token' })
     if (!mission.probe?.enabled) return this.json(res, 403, { ok: false, error: 'probe disabled' })
     const now = Date.now()
+    if (this.rateBuckets.size > 200) {
+      for (const [id, timestamps] of this.rateBuckets) if (!timestamps.some(t => now - t < 60000)) this.rateBuckets.delete(id)
+    }
     const bucket = (this.rateBuckets.get(mission.id) || []).filter(timestamp => now - timestamp < 60000)
     if (bucket.length >= this.config.maxSignalsPerMinute) return this.json(res, 429, { ok: false, error: 'probe rate limit exceeded' })
     if (this.service.store.countSignals(mission.id) >= this.config.maxSignalsPerMission) return this.json(res, 429, { ok: false, error: 'probe signal quota exceeded' })
     bucket.push(now)
     this.rateBuckets.set(mission.id, bucket)
-    let type = body.type || (isFeedback ? 'feedback' : 'event')
+    let type = isFeedback ? 'feedback' : (body.type || 'event')
     const allowed = new Set(['pageview', 'event', 'error', 'performance', 'feedback', 'conversion', 'metric'])
     if (!allowed.has(type)) type = 'event'
-    const data = body.data && typeof body.data === 'object' ? body.data : {}
+    let data = body.data && typeof body.data === 'object' && !Array.isArray(body.data) ? { ...body.data } : {}
+    if (isFeedback) {
+      if (data.sentiment === undefined && typeof body.sentiment === 'string') data.sentiment = body.sentiment
+      if (data.text === undefined && typeof body.text === 'string') data.text = body.text
+      if (data.sentiment === undefined && typeof body.name === 'string' && ['positive', 'negative', 'neutral'].includes(body.name)) data.sentiment = body.name
+      if (!['positive', 'negative', 'neutral'].includes(data.sentiment)) data.sentiment = 'neutral'
+    }
     if (isFeedback && !data.sentiment) type = 'feedback'
     let cleanData = {}
     try {
@@ -134,7 +175,8 @@ export class ExperienceServer {
       cleanData = serialized.length > 4000 ? { truncated: true, preview: serialized.slice(0, 2000) } : JSON.parse(serialized)
     } catch { cleanData = {} }
     const signal = {
-      type, name: truncate(String(body.name || ''), 200) || null, value: Number.isFinite(Number(body.value)) ? Number(body.value) : null,
+      type, name: truncate(String(body.name || ''), 200) || null,
+      value: body.value !== null && body.value !== undefined && body.value !== '' && Number.isFinite(Number(body.value)) ? Number(body.value) : null,
       sessionId: truncate(String(body.sessionId || ''), 120) || null, route: truncate(String(body.route || ''), 300) || null,
       releaseId: this.currentReleaseId(mission), data: cleanData, createdAt: new Date().toISOString(),
     }
@@ -162,9 +204,10 @@ export class ExperienceServer {
     const release = this.service.releases.currentRelease(mission)
     if (!release) return this.json(res, 404, { ok: false, error: 'no active experience release' })
     const dir = this.service.releases.releaseDir(mission, release.id)
-    let rel = decodeURIComponent(remainder || '').replace(/\\/g, '/').replace(/^\/+/, '')
+    let rel
+    try { rel = decodeURIComponent(remainder || '').replace(/\\/g, '/').replace(/^\/+/, '') } catch { return this.json(res, 400, { ok: false, error: 'invalid path' }) }
     if (!rel || rel.endsWith('/')) rel = (rel || '') + (mission.experience?.entryPath || 'index.html')
-    if (rel.split('/').some(part => part === '..' || part.startsWith('.'))) return this.json(res, 400, { ok: false, error: 'invalid path' })
+    if (rel.split('/').some(part => part === '..' || part.startsWith('.') || part === 'node_modules')) return this.json(res, 400, { ok: false, error: 'invalid path' })
     let realDir
     try { realDir = fs.realpathSync(dir) } catch { return this.json(res, 404, { ok: false, error: 'release missing' }) }
     const target = path.resolve(realDir, rel)
@@ -185,9 +228,10 @@ export class ExperienceServer {
     if (ext === '.html') {
       const sdkUrl = `/probe.js?id=${encodeURIComponent(mission.id)}&token=${encodeURIComponent(mission.probe.token)}&release=${encodeURIComponent(release.id)}`
       const injection = `<script>window.__MT_RELEASE__=${JSON.stringify(release.id)};</script><script src="${sdkUrl}"></script>`
-      const html = content.toString('utf8').replace(/<\/body>/i, injection + '</body>')
+      let html = content.toString('utf8')
+      html = /<\/body>/i.test(html) ? html.replace(/<\/body>/i, injection + '</body>') : html + injection
       res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store' })
-      res.end(html.includes('__MT_RELEASE__') ? html : html + injection)
+      res.end(html)
       return
     }
     res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': 'no-store' })

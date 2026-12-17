@@ -28,14 +28,19 @@ export function detectVerification(repoPath) {
   if (!repoPath) return []
   const root = path.resolve(repoPath)
   try {
-    if (fs.existsSync(path.join(root, 'scripts', 'verify.mjs'))) return ['node scripts/verify.mjs']
+    for (const file of ['scripts/verify.mjs', 'scripts/verify.js', 'verify.mjs', 'verify.js']) {
+      if (fs.existsSync(path.join(root, file))) return [`node ${file}`]
+    }
     const pkgFile = path.join(root, 'package.json')
     if (fs.existsSync(pkgFile)) {
       const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'))
-      if (pkg.scripts && pkg.scripts.test) return ['npm test --silent']
-      if (pkg.scripts && pkg.scripts.build) return ['npm run build --silent']
+      const manager = typeof pkg.packageManager === 'string' && pkg.packageManager.trim()
+        ? pkg.packageManager.split('@')[0]
+        : fs.existsSync(path.join(root, 'pnpm-lock.yaml')) ? 'pnpm'
+          : fs.existsSync(path.join(root, 'yarn.lock')) ? 'yarn' : 'npm'
+      if (pkg.scripts && pkg.scripts.test) return [`${manager} test --silent`]
+      if (pkg.scripts && pkg.scripts.build) return [`${manager} run build --silent`]
     }
-    if (fs.existsSync(path.join(root, 'verify.mjs'))) return ['node verify.mjs']
   } catch { /* detection is best-effort; worker can still deliver with file check */ }
   return []
 }
@@ -44,11 +49,14 @@ export function detectVerification(repoPath) {
 export function parseGitHubInput(value) {
   const raw = String(value || '').trim()
   if (!raw) return null
-  let match = raw.match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i)
+  let match = raw.match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?(?:[?#].*)?$/i)
   if (!match) match = raw.match(/^(?:ssh:\/\/)?git@github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i)
-  if (!match && !raw.includes('\\') && !raw.startsWith('/') && !raw.includes(':')) match = raw.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/)
+  if (!match && !raw.includes('\\') && !raw.startsWith('/') && !raw.includes(':')) match = raw.match(/^([A-Za-z0-9][A-Za-z0-9_.-]*)\/([A-Za-z0-9][A-Za-z0-9_.-]*)$/)
   if (!match) return null
-  return { owner: match[1], repo: match[2].replace(/\.git$/i, '') }
+  const owner = match[1]
+  const repo = match[2].replace(/\.git$/i, '')
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..' || /^\.+$/.test(owner) || /^\.+$/.test(repo)) return null
+  return { owner, repo }
 }
 
 function normalizeRepo(input, config) {
@@ -56,9 +64,14 @@ function normalizeRepo(input, config) {
   const provider = String(raw.provider || config.forge.defaultProvider || 'local').toLowerCase()
   const defaultBranch = text(raw.defaultBranch || input.defaultBranch, 120) || 'main'
   if (provider === 'github') {
-    const slug = text(raw.slug || (raw.owner && raw.repo ? `${raw.owner}/${raw.repo}` : input.repoSlug), 200)
-    const [owner, repo] = slug.split('/')
-    if (!owner || !repo) throw new TowerError('GitHub 仓库需要 owner/repo 形式', 'CHARTER_REPO_INVALID')
+    const rawOwner = raw.owner || input.owner || ''
+    const rawRepo = raw.repo || input.repoName || ''
+    const slug = text(raw.slug || (rawOwner && rawRepo ? `${rawOwner}/${rawRepo}` : input.repoSlug), 200)
+    const parts = slug.split('/')
+    if (parts.length !== 2 || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(parts[0]) || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(parts[1]) || parts.some(part => part === '.' || part === '..')) {
+      throw new TowerError('GitHub 仓库需要合法的 owner/repo 形式', 'CHARTER_REPO_INVALID')
+    }
+    const [owner, repo] = parts
     return { provider: 'github', owner, repo, slug: `${owner}/${repo}`, defaultBranch }
   }
   const repoPath = text(raw.path || raw.root || input.repoPath, 1000)
@@ -80,7 +93,7 @@ function normalizeAcceptance(raw, commands, entryPath, experienceType = 'static-
     for (const item of raw) {
       if (typeof item === 'string' && item.trim()) list.push({ id: newId('ac'), text: item.trim().slice(0, 1000), verify: null })
       else if (item && typeof item === 'object') {
-        list.push({ id: newId('ac'), text: text(item.text, 1000) || '验收条件', verify: item.verify && typeof item.verify === 'object' ? item.verify : null })
+        list.push({ id: newId('ac'), text: text(item.text, 1000) || '验收条件', verify: sanitizeVerify(item.verify) })
       }
     }
   }
@@ -99,6 +112,62 @@ function normalizeAcceptance(raw, commands, entryPath, experienceType = 'static-
   return list
 }
 
+function normalizeScopes(value, fallback = ['**']) {
+  if (value === undefined || value === null) return fallback
+  if (!Array.isArray(value)) throw new TowerError('写入作用域必须是字符串数组', 'CHARTER_SCOPE_INVALID')
+  const list = value.map(scope => text(scope, 300)).filter(Boolean).slice(0, 50)
+  if (list.length === 0) throw new TowerError('写入作用域不能为空白；请明确列出可写路径', 'CHARTER_SCOPE_INVALID')
+  return list
+}
+
+function sanitizeVerify(verify) {
+  if (!verify || typeof verify !== 'object' || Array.isArray(verify)) return null
+  const type = text(verify.type, 40)
+  if (type === 'command') {
+    const command = text(verify.command, 2000)
+    if (!command) throw new TowerError('验收命令不能为空', 'CHARTER_VERIFY_INVALID')
+    const timeoutMs = Math.min(600000, Math.max(1000, Math.floor(Number(verify.timeoutMs)) || 60000))
+    return { type, command, timeoutMs }
+  }
+  if (type === 'fileExists' || type === 'fileContains') {
+    const target = text(verify.path, 500).replace(/\\/g, '/').replace(/^\.\//, '')
+    if (!target || target.startsWith('/') || /^[A-Za-z]:\//.test(target) || target.split('/').includes('..') || target.includes('\0')) {
+      throw new TowerError('验收文件路径必须是工作树内的相对路径', 'CHARTER_VERIFY_INVALID')
+    }
+    if (type === 'fileExists') return { type, path: target }
+    return { type, path: target, text: text(verify.text, 2000) }
+  }
+  if (type === 'fileChanged') {
+    const pathPattern = text(verify.pathPattern, 300) || undefined
+    const minFiles = Number.isFinite(Number(verify.minFiles)) ? Math.min(1000, Math.max(1, Math.floor(Number(verify.minFiles)))) : 1
+    return { type, ...(pathPattern ? { pathPattern } : {}), minFiles, allowDeletes: verify.allowDeletes === true }
+  }
+  throw new TowerError(`不支持的验收断言类型：${type || '(缺失)'}`, 'CHARTER_VERIFY_INVALID')
+}
+
+function normalizeGuardrails(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return DEFAULT_GUARDRAILS.map(item => ({ ...item }))
+  const allowed = new Set(['error_count', 'negative_feedback', 'positive_feedback', 'p95_latency_ms', 'total_signals', 'conversion_count'])
+  const list = []
+  for (const item of raw) {
+    const metric = text(item?.metric, 100)
+    if (!metric) continue
+    if (!allowed.has(metric)) throw new TowerError(`不支持的护栏指标：${metric}`, 'CHARTER_GUARDRAIL_INVALID')
+    const guard = { metric, label: text(item?.label, 160) || metric }
+    for (const key of ['max', 'min']) {
+      const value = item?.[key]
+      if (value === null || value === undefined || value === '') continue
+      const number = Number(value)
+      if (!Number.isFinite(number)) throw new TowerError(`护栏 ${metric}.${key} 必须是有限数值`, 'CHARTER_GUARDRAIL_INVALID')
+      guard[key] = number
+    }
+    if (guard.max === undefined && guard.min === undefined) throw new TowerError(`护栏 ${metric} 至少需要 max 或 min`, 'CHARTER_GUARDRAIL_INVALID')
+    if (guard.max !== undefined && guard.min !== undefined && guard.max < guard.min) throw new TowerError(`护栏 ${metric} 的 max 不能小于 min`, 'CHARTER_GUARDRAIL_INVALID')
+    list.push(guard)
+  }
+  return list.length ? list : DEFAULT_GUARDRAILS.map(item => ({ ...item }))
+}
+
 function normalizeSeedTasks(input, commands, entryPath, experienceType, existingProject) {
   const rawTasks = Array.isArray(input.seedTasks) ? input.seedTasks : []
   const seeds = []
@@ -109,7 +178,7 @@ function normalizeSeedTasks(input, commands, entryPath, experienceType, existing
     seeds.push({
       title, description: text(item.description || item.detail, 8000) || title,
       riskTier: normalizeRiskTier(item.riskTier, 'R1'), priority: Math.round(Number(item.priority) || 50),
-      writeScopes: Array.isArray(item.writeScopes) && item.writeScopes.length ? item.writeScopes.map(scope => text(scope, 300)).filter(Boolean) : ['**'],
+      writeScopes: normalizeScopes(item.writeScopes),
       acceptanceCriteria: normalizeAcceptance(item.acceptanceCriteria, commands, entryPath, experienceType),
     })
   }
@@ -117,8 +186,9 @@ function normalizeSeedTasks(input, commands, entryPath, experienceType, existing
   if (seeds.length === 0 && initialGoal) {
     seeds.push({
       title: truncate(initialGoal.split(/\r?\n/)[0], 120), description: initialGoal, riskTier: 'R1', priority: 60,
-      writeScopes: Array.isArray(input.writeScopes) && input.writeScopes.length ? input.writeScopes.map(scope => text(scope, 300)) : ['**'],
+      writeScopes: normalizeScopes(input.writeScopes),
       acceptanceCriteria: normalizeAcceptance(input.initialAcceptance, commands, entryPath, experienceType),
+      auto: !Array.isArray(input.initialAcceptance) || input.initialAcceptance.length === 0,
     })
   }
   if (seeds.length === 0) {
@@ -161,9 +231,7 @@ export function compileCharter(input, config) {
     baseline: Number.isFinite(Number(northRaw.baseline)) ? Number(northRaw.baseline) : null,
     target: Number.isFinite(Number(northRaw.target)) ? Number(northRaw.target) : null,
   }
-  const guardrails = Array.isArray(input.guardrails) && input.guardrails.length
-    ? input.guardrails.map(item => ({ metric: text(item?.metric, 100), label: text(item?.label || item?.metric, 160), ...(Number.isFinite(Number(item?.max)) ? { max: Number(item.max) } : {}), ...(Number.isFinite(Number(item?.min)) ? { min: Number(item.min) } : {}) })).filter(item => item.metric)
-    : DEFAULT_GUARDRAILS.map(item => ({ ...item }))
+  const guardrails = normalizeGuardrails(input.guardrails)
   const repo = normalizeRepo(input, config)
   const existingProject = input.repoExisting !== undefined
     ? Boolean(input.repoExisting)
@@ -173,6 +241,7 @@ export function compileCharter(input, config) {
   const expRaw = input.experience && typeof input.experience === 'object' ? input.experience : {}
   const experienceExplicit = Boolean(text(expRaw.type, 40) || text(expRaw.entryPath, 300))
   const expType = text(expRaw.type, 40) || (existingProject && repo.provider === 'local' && !fs.existsSync(path.join(repo.path, 'index.html')) ? 'internal' : 'static-site')
+  if (!['static-site', 'internal', 'none'].includes(expType)) throw new TowerError(`不支持的体验类型：${expType}`, 'CHARTER_EXPERIENCE_INVALID')
   const entryPath = (text(expRaw.entryPath, 300).replace(/^\/+/, '')) || (expType === 'internal' || expType === 'none' ? '' : 'index.html')
   if (entryPath.includes('..')) throw new TowerError('体验入口路径不合法', 'CHARTER_EXPERIENCE_INVALID')
   const experience = {
@@ -198,7 +267,7 @@ export function compileCharter(input, config) {
     maxAttemptsPerTask: positiveInt(b.maxAttemptsPerTask, 2, 1, 5),
     maxOpenTasks: positiveInt(b.maxOpenTasks, 8, 1, 50),
     maxNewTasksPerDay: positiveInt(b.maxNewTasksPerDay, 10, 1, 100),
-    explorationRatio: Math.min(0.8, Math.max(0, Number(b.explorationRatio ?? 0.2) || 0.2)),
+    explorationRatio: (() => { const value = Number(b.explorationRatio); return Number.isFinite(value) && b.explorationRatio !== null && b.explorationRatio !== '' ? Math.min(0.8, Math.max(0, value)) : 0.2 })(),
   }
   const protectedPaths = Array.isArray(input.protectedPaths) ? input.protectedPaths.map(item => text(item, 300)).filter(Boolean) : []
   const guardText = (value, fallback) => text(value, 8000) || fallback
@@ -216,12 +285,17 @@ export function compileCharter(input, config) {
     seedTasks: normalizeSeedTasks(input, verification.commands, entryPath, expType, existingProject),
     stopConditions: {
       restWhenNoReadyWork: true, pauseOnBudgetExceeded: true, pauseOnGuardrailRollback: false,
-      maxConsecutiveFailures: positiveInt(input.maxConsecutiveFailures, 3, 1, 20),
+      maxConsecutiveFailures: positiveInt(input.stopConditions?.maxConsecutiveFailures ?? input.maxConsecutiveFailures, 3, 1, 20),
     },
     probe: { token: 'prb_' + randomBytes(16).toString('hex') },
     amendmentRule: '目的、目标用户、预算上限、红线与自治授权上限的修改只能由人类在章程修订中确认；系统只能提议。',
   }
-  compiled.hash = sha256(canonicalJson({ ...compiled, hash: undefined }))
+  // Probe tokens and generated acceptance IDs are transient; exclude them from the deterministic charter hash.
+  const hashView = {
+    ...compiled, probe: { ...compiled.probe, token: undefined },
+    seedTasks: compiled.seedTasks.map(task => ({ ...task, acceptanceCriteria: (task.acceptanceCriteria || []).map(item => ({ ...item, id: undefined })) })),
+  }
+  compiled.hash = sha256(canonicalJson(hashView))
   return compiled
 }
 
@@ -234,7 +308,7 @@ export function buildMissionRecord(charter, config) {
     redlines: charter.redlines, repo: charter.repo, experience: charter.experience, verification: charter.verification,
     existingProject: Boolean(charter.existingProject), experienceExplicit: Boolean(charter.experienceExplicit), verificationExplicit: Boolean(charter.verificationExplicit),
     provenance: { repo: charter.repo, experience: charter.experience, verification: charter.verification, autonomy: charter.autonomy },
-    autonomy: { ...charter.autonomy, currentAllowance: { riskTier: charter.autonomy.initialRiskTier, exposurePercent: 100, rampSuccesses: 0 } },
+    autonomy: { ...charter.autonomy, currentAllowance: { riskTier: charter.autonomy.initialRiskTier, exposurePercent: Math.min(100, charter.autonomy.maxExposurePercent || 100), rampSuccesses: 0 } },
     budgets: charter.budgets, protectedPaths: charter.protectedPaths, seedTasks: charter.seedTasks,
     stopConditions: charter.stopConditions, probe: charter.probe, amendmentRule: charter.amendmentRule,
     charterHash: charter.hash, charterVersion: charter.version, preflight: null,

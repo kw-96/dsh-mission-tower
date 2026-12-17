@@ -1,5 +1,16 @@
 import os from 'node:os'
 import path from 'node:path'
+import { TowerError } from './util.js'
+
+function finiteNumber(value, fallback, { min = -Infinity, max = Number.MAX_SAFE_INTEGER, integer = false } = {}) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < min || n > max) return fallback
+  return integer ? Math.floor(n) : n
+}
+
+function positiveInt(value, fallback, min = 1, max = 2147483647) {
+  return finiteNumber(value, fallback, { min, max, integer: true })
+}
 
 function defaultDshBin() {
   if (process.env.DSH_INSTALL_DIR) return path.join(process.env.DSH_INSTALL_DIR, 'lib', 'bin.js')
@@ -22,27 +33,27 @@ export function resolveConfig(raw = {}) {
   const release = raw.release || {}
   const verifier = raw.verifier || {}
 
+  const releaseObs = release.observationWindowMs ?? raw.observationWindowMs
+  const isolation = worker.isolation || 'same-user'
+  if (!['same-user', 'external'].includes(isolation)) throw new TowerError(`不支持的 worker.isolation：${isolation}；仅支持 same-user（软隔离）或 external（外部信任域）`, 'CONFIG_INVALID')
+  const port = experience.port === 0 || experience.port === '0' ? 0 : finiteNumber(experience.port, 19393, { min: 1, max: 65535, integer: true })
   return {
     stateDir,
     dshHome,
-    tickIntervalMs: Number(raw.tickIntervalMs) > 0 ? Number(raw.tickIntervalMs) : 1500,
+    tickIntervalMs: positiveInt(raw.tickIntervalMs, 1500, 50, 2147483647),
     autoTick: raw.autoTick !== false,
-    observationWindowMs: Number(raw.observationWindowMs) > 0 ? Number(raw.observationWindowMs) : 8000,
     externalStopFile: path.resolve(raw.externalStopFile || path.join(path.dirname(stateDir), 'MISSION_TOWER_STOP')),
     worker: {
       adapter: worker.adapter || 'acp',
-      isolation: worker.isolation || 'same-user',
+      isolation,
       nodePath: worker.nodePath || process.execPath,
       dshBin: worker.dshBin || defaultDshBin(),
       dshHome: path.resolve(worker.dshHome || path.join(stateDir, 'worker-home')),
-      model: worker.model || '',
-      timeoutMs: Number(worker.timeoutMs) > 0 ? Number(worker.timeoutMs) : 180000,
-      startupTimeoutMs: Number(worker.startupTimeoutMs) > 0 ? Number(worker.startupTimeoutMs) : 30000,
-      estimatedTokensPerAttempt: Number(worker.estimatedTokensPerAttempt) > 0 ? Number(worker.estimatedTokensPerAttempt) : 4000,
-      maxTurns: Number(worker.maxTurns) > 0 ? Number(worker.maxTurns) : 1,
+      timeoutMs: positiveInt(worker.timeoutMs, 180000, 1000, 2147483647),
+      startupTimeoutMs: positiveInt(worker.startupTimeoutMs, 30000, 1000, 2147483647),
+      estimatedTokensPerAttempt: positiveInt(worker.estimatedTokensPerAttempt, 4000, 1, 100000000),
       extraArgs: Array.isArray(worker.extraArgs) ? worker.extraArgs.map(String) : [],
       env: worker.env && typeof worker.env === 'object' ? worker.env : {},
-      permissionPolicy: worker.permissionPolicy || 'reject',
       patchFile: worker.patchFile || '',
     },
     forge: {
@@ -61,27 +72,24 @@ export function resolveConfig(raw = {}) {
     },
     release: {
       root: path.resolve(release.root || path.join(stateDir, 'experience')),
-      buildTimeoutMs: Number(release.buildTimeoutMs) > 0 ? Number(release.buildTimeoutMs) : 120000,
-      observationWindowMs: Number(release.observationWindowMs) > 0 ? Number(release.observationWindowMs) : 8000,
+      buildTimeoutMs: positiveInt(release.buildTimeoutMs, 120000, 1000, 2147483647),
+      observationWindowMs: positiveInt(releaseObs, 8000, 100, 2147483647),
+      minSampleSignals: finiteNumber(release.minSampleSignals, 1, { min: 0, max: 100000, integer: true }),
       rollbackOnGuardrail: release.rollbackOnGuardrail !== false,
       smokeCommand: release.smokeCommand || '',
     },
     experience: {
       host: experience.host || '127.0.0.1',
-      port: experience.port === 0 ? 0 : Number(experience.port) > 0 ? Number(experience.port) : 19393,
-      publicBaseUrl: String(experience.publicBaseUrl || '').replace(/\/$/, ''),
-      maxBodyBytes: Number(experience.maxBodyBytes) > 0 ? Number(experience.maxBodyBytes) : 512 * 1024,
-      rawRetentionDays: Number(experience.rawRetentionDays) > 0 ? Number(experience.rawRetentionDays) : 14,
-      maxSignalsPerMinute: Number(experience.maxSignalsPerMinute) > 0 ? Number(experience.maxSignalsPerMinute) : 240,
-      maxSignalsPerMission: Number(experience.maxSignalsPerMission) > 0 ? Number(experience.maxSignalsPerMission) : 20000,
+      port,
+      publicBaseUrl: String(experience.publicBaseUrl || '').trim().replace(/\/+$/, ''),
+      maxBodyBytes: positiveInt(experience.maxBodyBytes, 512 * 1024, 1024, 50 * 1024 * 1024),
+      rawRetentionDays: positiveInt(experience.rawRetentionDays, 14, 1, 3650),
+      maxSignalsPerMinute: positiveInt(experience.maxSignalsPerMinute, 240, 1, 1000000),
+      maxSignalsPerMission: positiveInt(experience.maxSignalsPerMission, 20000, 1, 10000000),
     },
     verifier: {
       agentEnabled: verifier.agentEnabled === true,
-      timeoutMs: Number(verifier.timeoutMs) > 0 ? Number(verifier.timeoutMs) : 120000,
-    },
-    model: {
-      provider: (raw.model && raw.model.provider) || 'deepseek-official',
-      name: (raw.model && raw.model.name) || '',
+      timeoutMs: positiveInt(verifier.timeoutMs, 120000, 1000, 2147483647),
     },
   }
 }
