@@ -11,15 +11,15 @@
 要求 **DeepSeek Harness `>=0.3.0-rc.2 <0.4.0`**（已在 0.3.0-rc.2 实测）与 **Node.js ≥ 24**。零 npm 运行时依赖、无需构建步骤。
 
 - **DSH 插件市场（dshmarket）**：市场收录后可在「发现」页搜索 **任务塔** 或 `dsh-mission-tower`，按卡片提示安装并启用。
-- **npm 包**：在 DSH 的 **Plugins → Add plugin** 填入 `dsh-mission-tower@0.1.1`，或执行：
+- **npm 包**：在 DSH 的 **Plugins → Add plugin** 填入 `dsh-mission-tower@0.1.2`，或执行：
 
   ```bash
-  dsh plugin --profile <专用profile> add dsh-mission-tower@0.1.1
+  dsh plugin --profile <专用profile> add dsh-mission-tower@0.1.2
   ```
 
   pnpm 在首次发布后的前 24 小时内可能仍解析不到最新版，此时请写明确版本号；之后可以直接用 `dsh-mission-tower` 获取最新版。
 - **GitHub 源码**：`dsh plugin --profile <专用profile> add github:kw-96/dsh-mission-tower`
-- **预构建包**：[Releases](https://github.com/kw-96/dsh-mission-tower/releases) 提供 `dsh-mission-tower-0.1.1.tgz`，可在 **Plugins → Add plugin** 中安装。
+- **预构建包**：[Releases](https://github.com/kw-96/dsh-mission-tower/releases) 提供 `dsh-mission-tower-0.1.2.tgz`，可在 **Plugins → Add plugin** 中安装。
 
 > 仅给 profile 换名字不会隔离数据。建议安装到**独立 `DSH_HOME` 的专用实例**，或至少为它配置独立的 `stateDir`；不要和正在使用的桌面 profile 共用自治账本。安装后打开左侧栏的 **任务塔**，无需手写 YAML。
 
@@ -51,7 +51,7 @@
 - **预览与探针**：静态体验由本机 `127.0.0.1:19393` 提供服务（端口被占用时自动改用可用端口）。探针只向该插件自己的本地 ingest 接口发送页面访问、错误、性能与反馈；反馈数据保存在本机账本中，不会由插件额外上传到第三方遥测服务。打开静态体验页会加载该本地探针。
 - **模型与 GitHub**：执行任务时，项目提示与受管工作树中的相关文件会通过 DSH ACP 发送给你配置的模型提供方；GitHub 路径会访问 GitHub API 与 Git 远端。GitHub 凭据来自本机 `gh auth login`，或 DSH 凭据 / 环境变量 `MISSION_TOWER_GITHUB_TOKEN`，只在内存中使用，不写入项目文件或日志。
 - **隔离等级**：默认 `same-user` 是**软隔离**（独立 Git 工作树、写作用域与受保护路径检查、受管 Git 提交/验证），不是内核级安全沙箱；Worker 仍以同一 OS 用户运行。无人值守的生产用途请放到独立低权 OS 账户、容器或 VM 中，或使用外部信任域。
-- **验证范围如实说明**：GitHub 写入路径已通过适配器/单元测试与 mock 验证，但尚未在真实 GitHub 仓库写入实测；首次连接真实仓库前请按自己的分支保护规则试一次。真实 ACP Worker、一句话新建静态项目、反馈驱动发布、已有本地工作区优化与回写已在隔离 DSH 0.3.0-rc.2 实例中跑通。
+- **验证范围如实说明**：GitHub 写入路径已通过适配器/单元测试与 mock 验证，但尚未在真实 GitHub 仓库写入实测；首次连接真实仓库前请按自己的分支保护规则试一次。真实 ACP Worker、一句话新建静态项目、反馈驱动发布、已有本地工作区优化与回写已在隔离 DSH 0.3.0-rc.2 CLI 实例中跑通；DSH 桌面端 0.3.0-rc.3 打包运行时的 ACP 入口解析与 `initialize` 握手已在隔离临时 `DSH_HOME` 验证。
 - **项目形态**：代码/文档型已有项目每次立项完成一项优化，可在任务休息后点 **继续优化** 继续下一轮；静态网页项目会从真实反馈持续迭代（受预算、护栏与自治授权约束）。
 
 ## 进阶配置
@@ -66,7 +66,7 @@ node --test test/*.test.mjs
 ```
 
 - `scripts/check.mjs`：manifest、locale/detail 文档、预览图、screenshots、Client 沙箱加载与语法检查。
-- 46 项测试覆盖：已有项目识别/验证/回写、DSH 工作区发现、GitHub 输入与合并对账、一句话新建、完整交付闭环、反馈 → Finding → 任务、最小样本门槛、护栏回滚、熔断与恢复、暂停/急停、自动升档、leader 接管、崩溃恢复、并发发布、探针校验与限流、备份、Git 安全、发布完整性、Worker/ACP 与 UI 回归。
+- 47 项测试覆盖：已有项目识别/验证/回写、DSH 工作区发现、GitHub 输入与合并对账、一句话新建、完整交付闭环、反馈 → Finding → 任务、最小样本门槛、护栏回滚、熔断与恢复、暂停/急停、自动升档、leader 接管、崩溃恢复、并发发布、探针校验与限流、备份、Git 安全、发布完整性、Worker/ACP、桌面端 ACP 入口解析与 UI 回归。
 
 ## 更多文档
 

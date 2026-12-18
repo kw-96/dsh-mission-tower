@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 — 2026-12-18
+
+- 修复在 DSH 桌面端安装后预检失败「找不到 DSH ACP 入口：（空）」：支持从 Electron `resourcesPath` / `app.asar`、桌面 Host 进程参数与环境变量定位内置的 `@deepseek-ai/dsh/lib/bin.js`，并以 Electron Node 模式启动 ACP Worker。
+- 新增桌面打包入口解析回归测试，测试总数更新为 47。
+
 ## 0.1.1 — 2026-12-18
 
 - 更新插件面板图标为与市场图标、详情预览一致的任务塔叠卡标识。
