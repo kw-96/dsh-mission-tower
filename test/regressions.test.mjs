@@ -6,7 +6,7 @@ import path from 'node:path'
 import http from 'node:http'
 import { spawnSync } from 'node:child_process'
 import { LedgerStore } from '../src/host/store.js'
-import { resolveConfig } from '../src/host/config.js'
+import { resolveConfig, resolveDshBin } from '../src/host/config.js'
 import { canonicalJson, redact, safeMessage, scrubSecrets } from '../src/host/util.js'
 import { checkWriteScope, isProtectedPath, matchGlob, normalizeRelative, riskAllowed } from '../src/host/policy.js'
 import { compileCharter, parseGitHubInput } from '../src/host/charter.js'
@@ -105,6 +105,31 @@ test('config: 有限数值校验、顶层/嵌套观察窗兼容、移除死配�
   assert.equal(resolveConfig({ experience: { rawRetentionDays: Infinity } }).experience.rawRetentionDays, 14)
   assert.equal(resolveConfig({ experience: { port: 70000 } }).experience.port, 19393)
   assert.throws(() => resolveConfig({ worker: { isolation: 'container' } }), /CONFIG_INVALID|不支持/)
+})
+
+test('config: DSH 桌面端 app.asar / Electron resources 中的 ACP 入口可解析', () => {
+  const root = tempDir('mt-desktop-')
+  const resources = path.join(root, 'resources')
+  const dshBin = path.join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+  fs.mkdirSync(path.dirname(dshBin), { recursive: true })
+  fs.writeFileSync(dshBin, '#!/usr/bin/env node\n')
+  const hostScript = path.join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
+  fs.mkdirSync(path.dirname(hostScript), { recursive: true })
+  fs.writeFileSync(hostScript, '')
+  const exe = path.join(root, 'DeepSeek Harness.exe')
+  fs.writeFileSync(exe, '')
+  const desktopArgv = [exe, '--expose-internals', hostScript, path.join(resources, 'app.asar', 'dsh')]
+  assert.equal(resolveDshBin({ env: {}, argv: desktopArgv, execPath: exe, resourcesPath: resources }), path.resolve(dshBin))
+  assert.equal(resolveDshBin({ env: {}, argv: desktopArgv, execPath: exe, resourcesPath: undefined }), path.resolve(dshBin))
+  assert.equal(resolveDshBin({ env: {}, argv: [null, '--expose-internals', hostScript], execPath: exe, resourcesPath: undefined }), path.resolve(dshBin))
+  assert.equal(resolveDshBin({ env: {}, argv: [exe], execPath: exe, resourcesPath: resources }), path.resolve(dshBin))
+  assert.equal(resolveDshBin({ env: {}, argv: [], execPath: exe, resourcesPath: undefined }), path.resolve(dshBin))
+  const isolatedExe = path.join(root, 'isolated-bin', 'DeepSeek Harness.exe')
+  fs.mkdirSync(path.dirname(isolatedExe), { recursive: true })
+  fs.writeFileSync(isolatedExe, '')
+  const missing = path.join(root, 'missing-install')
+  assert.equal(resolveDshBin({ env: { DSH_INSTALL_DIR: missing }, argv: [], execPath: isolatedExe, resourcesPath: path.join(root, 'nowhere') }), path.resolve(missing, 'lib', 'bin.js'))
+  assert.equal(resolveDshBin({ env: {}, argv: [isolatedExe, 'server.js'], execPath: isolatedExe, resourcesPath: path.join(root, 'nowhere') }), '')
 })
 
 test('analytics: p95 最近秩、护栏别名、按发布筛选与 Finding 游标/摘要更新', () => {

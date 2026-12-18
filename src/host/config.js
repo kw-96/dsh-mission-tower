@@ -1,5 +1,6 @@
 import os from 'node:os'
 import path from 'node:path'
+import fs from 'node:fs'
 import { TowerError } from './util.js'
 
 function finiteNumber(value, fallback, { min = -Infinity, max = Number.MAX_SAFE_INTEGER, integer = false } = {}) {
@@ -12,11 +13,67 @@ function positiveInt(value, fallback, min = 1, max = 2147483647) {
   return finiteNumber(value, fallback, { min, max, integer: true })
 }
 
-function defaultDshBin() {
-  if (process.env.DSH_INSTALL_DIR) return path.join(process.env.DSH_INSTALL_DIR, 'lib', 'bin.js')
-  const argv1 = process.argv[1] || ''
-  if (/[/\\]lib[/\\]bin\.js$/.test(argv1)) return argv1
-  return ''
+/**
+ * Locate the DSH CLI entry used for the out-of-process ACP Worker.
+ *
+ * Desktop runs the Host through an Electron Node-mode process whose argv does
+ * not end in `lib/bin.js`, and its DSH installation lives inside `app.asar`.
+ * Resolve from the environment, process anchors, and Electron's resources
+ * directory, checking the real (ASAR-aware) filesystem before falling back to
+ * the legacy env/argv value for a useful diagnostic.
+ */
+export function resolveDshBin({ env = process.env, argv = process.argv, execPath = process.execPath, resourcesPath = (process).resourcesPath } = {}) {
+  const candidates = []
+  const add = value => {
+    if (typeof value !== 'string' || !value || value.startsWith('-')) return
+    candidates.push(path.resolve(value))
+  }
+  const addPackageUnder = base => {
+    if (typeof base !== 'string' || !base) return
+    add(path.join(base, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+  }
+  const legacy = []
+  if (env?.DSH_INSTALL_DIR) {
+    const bin = path.join(env.DSH_INSTALL_DIR, 'lib', 'bin.js')
+    legacy.push(bin)
+    add(bin)
+  }
+  const legacyArgv = Array.isArray(argv) && typeof argv[1] === 'string' && /[/\\]lib[/\\]bin\.js$/.test(argv[1]) ? argv[1] : ''
+  if (legacyArgv) {
+    legacy.push(legacyArgv)
+    add(legacyArgv)
+  }
+  for (const raw of Array.isArray(argv) ? argv : []) {
+    if (typeof raw !== 'string' || !raw || raw.startsWith('-')) continue
+    const anchor = path.resolve(raw)
+    if (/\.(?:m?js|cjs)$/i.test(anchor) && /(?:^|[/\\])bin\.js$/i.test(anchor)) add(anchor)
+    addPackageUnder(anchor)
+    let dir = /\.(?:m?js|cjs)$/i.test(anchor) ? path.dirname(anchor) : anchor
+    for (let depth = 0; depth < 10; depth += 1) {
+      addPackageUnder(dir)
+      const parent = path.dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  }
+  const resourceRoots = []
+  if (typeof resourcesPath === 'string' && resourcesPath) resourceRoots.push(resourcesPath)
+  if (typeof execPath === 'string' && execPath) {
+    resourceRoots.push(path.join(path.dirname(execPath), 'resources'))
+    resourceRoots.push(path.join(path.dirname(execPath), 'Resources'))
+  }
+  for (const root of resourceRoots) {
+    add(path.join(root, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+    add(path.join(root, 'app.asar.unpacked', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+    addPackageUnder(path.join(root, 'dsh'))
+    addPackageUnder(path.join(root, 'app.asar', 'dsh'))
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
+    } catch { /* try the next candidate; ASAR paths may be unreadable outside Electron */ }
+  }
+  return legacy[0] || ''
 }
 
 /**
@@ -47,7 +104,7 @@ export function resolveConfig(raw = {}) {
       adapter: worker.adapter || 'acp',
       isolation,
       nodePath: worker.nodePath || process.execPath,
-      dshBin: worker.dshBin || defaultDshBin(),
+      dshBin: worker.dshBin || resolveDshBin(),
       dshHome: path.resolve(worker.dshHome || path.join(stateDir, 'worker-home')),
       timeoutMs: positiveInt(worker.timeoutMs, 180000, 1000, 2147483647),
       startupTimeoutMs: positiveInt(worker.startupTimeoutMs, 30000, 1000, 2147483647),
