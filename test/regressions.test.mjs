@@ -132,6 +132,39 @@ test('config: DSH 桌面端 app.asar / Electron resources 中的 ACP 入口可�
   assert.equal(resolveDshBin({ env: {}, argv: [isolatedExe, 'server.js'], execPath: isolatedExe, resourcesPath: path.join(root, 'nowhere') }), '')
 })
 
+test('config: 打包内置入口优先于 argv 祖先目录，显式 DSH_INSTALL_DIR 始终权威', () => {
+  const root = tempDir('mt-desktop-order-')
+  const home = path.join(root, 'Users', 'Name')
+  const install = path.join(home, 'AppData', 'Local', 'Programs', 'DeepSeek Harness')
+  const resources = path.join(install, 'resources')
+  const exe = path.join(install, 'DeepSeek Harness.exe')
+  fs.mkdirSync(install, { recursive: true })
+  fs.writeFileSync(exe, '')
+  const packaged = path.join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+  const hostScript = path.join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
+  for (const file of [packaged, hostScript]) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, '') }
+  const profile = path.join(home, '.dsh', 'profiles', 'desktop')
+  fs.mkdirSync(profile, { recursive: true })
+  const strayHome = path.join(home, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+  const strayArgv = path.join(root, 'unrelated', 'bin.js')
+  for (const file of [strayHome, strayArgv]) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, '') }
+  const argv = [exe, '--expose-internals', hostScript, path.join(resources, 'app.asar', 'dsh'), profile, strayArgv]
+  assert.equal(resolveDshBin({ env: {}, argv, execPath: exe, resourcesPath: resources }), path.resolve(packaged))
+  assert.equal(resolveDshBin({ env: {}, argv, execPath: exe, resourcesPath: undefined }), path.resolve(packaged))
+  const pinnedDir = path.join(root, 'pinned-dsh')
+  const pinned = path.join(pinnedDir, 'lib', 'bin.js')
+  fs.mkdirSync(path.dirname(pinned), { recursive: true })
+  fs.writeFileSync(pinned, '')
+  assert.equal(resolveDshBin({ env: { DSH_INSTALL_DIR: pinnedDir }, argv, execPath: exe, resourcesPath: resources }), path.resolve(pinned))
+  const missing = path.join(root, 'missing-pinned-dsh')
+  assert.equal(resolveDshBin({ env: { DSH_INSTALL_DIR: missing }, argv, execPath: exe, resourcesPath: resources }), path.resolve(missing, 'lib', 'bin.js'))
+  const npmBin = path.join(root, 'npm-cli', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+  fs.mkdirSync(path.dirname(npmBin), { recursive: true })
+  fs.writeFileSync(npmBin, '')
+  const plainNode = path.join(root, 'plain-node', 'node.exe')
+  assert.equal(resolveDshBin({ env: {}, argv: [plainNode, npmBin], execPath: plainNode, resourcesPath: undefined }), path.resolve(npmBin))
+})
+
 test('analytics: p95 最近秩、护栏别名、按发布筛选与 Finding 游标/摘要更新', () => {
   const signals = []
   for (let i = 1; i <= 20; i += 1) signals.push({ id: i, type: 'performance', name: 'interaction', value: i, releaseId: 'r1', data: {}, createdAt: new Date(1700000000000 + i).toISOString() })
