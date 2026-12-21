@@ -14,15 +14,18 @@ function positiveInt(value, fallback, min = 1, max = 2147483647) {
 }
 
 /**
- * Locate the DSH CLI entry used for the out-of-process ACP Worker.
+ * 定位出进程 ACP Worker 使用的 DSH CLI 入口。
  *
- * Desktop runs the Host through an Electron Node-mode process whose argv does
- * not end in `lib/bin.js`, and its DSH installation lives inside `app.asar`.
- * Resolve from the environment, process anchors, and Electron's resources
- * directory, checking the real (ASAR-aware) filesystem before falling back to
- * the legacy env/argv value for a useful diagnostic.
+ * 桌面端 Host 运行在 Electron Node 模式，argv 不以 `lib/bin.js` 结尾，DSH 安装位于 `app.asar` 内。
+ * 显式 `DSH_INSTALL_DIR` 始终权威；否则优先 Electron 打包的 resources 目录，再按进程 argv 锚点解析，
+ * 并通过（支持 ASAR 的）真实文件系统确认存在，缺失时保留 legacy argv 路径用于诊断。
  */
 export function resolveDshBin({ env = process.env, argv = process.argv, execPath = process.execPath, resourcesPath = (process).resourcesPath } = {}) {
+  // 显式 DSH_INSTALL_DIR 是锁定运行时的覆盖项；即使路径失效也原样返回，由预检报错，不能静默改用其他 DSH。
+  const installDir = typeof env?.DSH_INSTALL_DIR === 'string' ? env.DSH_INSTALL_DIR : ''
+  if (installDir) return path.join(installDir, 'lib', 'bin.js')
+  const args = Array.isArray(argv) ? argv : []
+  const legacyArgv = typeof args[1] === 'string' && /[/\\]lib[/\\]bin\.js$/.test(args[1]) ? args[1] : ''
   const candidates = []
   const add = value => {
     if (typeof value !== 'string' || !value || value.startsWith('-')) return
@@ -31,30 +34,6 @@ export function resolveDshBin({ env = process.env, argv = process.argv, execPath
   const addPackageUnder = base => {
     if (typeof base !== 'string' || !base) return
     add(path.join(base, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
-  }
-  const legacy = []
-  if (env?.DSH_INSTALL_DIR) {
-    const bin = path.join(env.DSH_INSTALL_DIR, 'lib', 'bin.js')
-    legacy.push(bin)
-    add(bin)
-  }
-  const legacyArgv = Array.isArray(argv) && typeof argv[1] === 'string' && /[/\\]lib[/\\]bin\.js$/.test(argv[1]) ? argv[1] : ''
-  if (legacyArgv) {
-    legacy.push(legacyArgv)
-    add(legacyArgv)
-  }
-  for (const raw of Array.isArray(argv) ? argv : []) {
-    if (typeof raw !== 'string' || !raw || raw.startsWith('-')) continue
-    const anchor = path.resolve(raw)
-    if (/\.(?:m?js|cjs)$/i.test(anchor) && /(?:^|[/\\])bin\.js$/i.test(anchor)) add(anchor)
-    addPackageUnder(anchor)
-    let dir = /\.(?:m?js|cjs)$/i.test(anchor) ? path.dirname(anchor) : anchor
-    for (let depth = 0; depth < 10; depth += 1) {
-      addPackageUnder(dir)
-      const parent = path.dirname(dir)
-      if (parent === dir) break
-      dir = parent
-    }
   }
   const resourceRoots = []
   if (typeof resourcesPath === 'string' && resourcesPath) resourceRoots.push(resourcesPath)
@@ -68,12 +47,27 @@ export function resolveDshBin({ env = process.env, argv = process.argv, execPath
     addPackageUnder(path.join(root, 'dsh'))
     addPackageUnder(path.join(root, 'app.asar', 'dsh'))
   }
+  // 打包内置入口优先于从 argv 祖先目录反推的包，避免用户家目录里的同名 DSH 覆盖桌面内置运行时。
+  if (legacyArgv) add(legacyArgv)
+  for (const raw of args) {
+    if (typeof raw !== 'string' || !raw || raw.startsWith('-')) continue
+    const anchor = path.resolve(raw)
+    if (/\.(?:m?js|cjs)$/i.test(anchor) && /(?:^|[/\\])bin\.js$/i.test(anchor)) add(anchor)
+    addPackageUnder(anchor)
+    let dir = /\.(?:m?js|cjs)$/i.test(anchor) ? path.dirname(anchor) : anchor
+    for (let depth = 0; depth < 10; depth += 1) {
+      addPackageUnder(dir)
+      const parent = path.dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  }
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
     } catch { /* try the next candidate; ASAR paths may be unreadable outside Electron */ }
   }
-  return legacy[0] || ''
+  return legacyArgv || ''
 }
 
 /**

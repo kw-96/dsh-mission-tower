@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布
+
+- 修复 `resolveDshBin()` 候选优先级：显式 `DSH_INSTALL_DIR` 保持最高优先级，路径失效时保留原路径供预检报错，不再静默改用其他 DSH 运行时。
+- 打包内置的 `app.asar` / Electron resources 入口优先于从进程参数祖先目录反推的包，避免用户目录或安装祖先目录中的同名 `node_modules/@deepseek-ai/dsh` 覆盖桌面内置入口。
+- 新增候选优先级与普通 npm CLI 回归断言，测试总数更新为 48。
+
 ## 0.1.2 — 2026-12-18
 
 - 修复在 DSH 桌面端安装后预检失败「找不到 DSH ACP 入口：（空）」：支持从 Electron `resourcesPath` / `app.asar`、桌面 Host 进程参数与环境变量定位内置的 `@deepseek-ai/dsh/lib/bin.js`，并以 Electron Node 模式启动 ACP Worker。

@@ -66,7 +66,7 @@ node --test test/*.test.mjs
 ```
 
 - `scripts/check.mjs`：manifest、locale/detail 文档、预览图、screenshots、Client 沙箱加载与语法检查。
-- 47 项测试覆盖：已有项目识别/验证/回写、DSH 工作区发现、GitHub 输入与合并对账、一句话新建、完整交付闭环、反馈 → Finding → 任务、最小样本门槛、护栏回滚、熔断与恢复、暂停/急停、自动升档、leader 接管、崩溃恢复、并发发布、探针校验与限流、备份、Git 安全、发布完整性、Worker/ACP、桌面端 ACP 入口解析与 UI 回归。
+- 48 项测试覆盖：已有项目识别/验证/回写、DSH 工作区发现、GitHub 输入与合并对账、一句话新建、完整交付闭环、反馈 → Finding → 任务、最小样本门槛、护栏回滚、熔断与恢复、暂停/急停、自动升档、leader 接管、崩溃恢复、并发发布、探针校验与限流、备份、Git 安全、发布完整性、Worker/ACP、桌面端 ACP 入口解析与优先级、UI 回归。
 
 ## 更多文档
 
